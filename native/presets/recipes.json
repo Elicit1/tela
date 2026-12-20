@@ -1,6 +1,6 @@
 {
   "$schema": "tela-recipes/v1",
-  "note": "Dest paths are relative to the models root and must stay inside it. sha256 is the upstream Hugging Face LFS oid (plain SHA-256 of the file bytes). Each variant may pin an optional rev (branch, tag or commit); it defaults to main and selects the /resolve/<rev>/<path> URL.",
+  "note": "Dest paths are relative to the models root and must stay inside it. sha256 is the upstream Hugging Face LFS oid (plain SHA-256 of the file bytes). Each variant may pin an optional rev (branch, tag or commit); it defaults to main and selects the /resolve/<rev>/<path> URL. A component may carry an optional auto map from architecture class (turing, ampere, ada, blackwell) to a format; only `tela pull --gpu auto` reads it, plain `tela pull` keeps the default.",
   "recipes": {
     "ref2va": {
       "description": "MiniMax-H3 Ref2VA core stack: DiT, Qwen3-VL 32B text encoder, Video VAE, BigVGAN Audio VAE.",
@@ -12,6 +12,10 @@
         {
           "name": "dit",
           "default": "int8",
+          "auto": {
+            "ampere": "w4a8",
+            "ada": "w4a8"
+          },
           "variants": [
             {
               "format": "int8",
@@ -43,6 +47,10 @@
         {
           "name": "text",
           "default": "int8",
+          "auto": {
+            "ampere": "w4a8",
+            "ada": "w4a8"
+          },
           "variants": [
             {
               "format": "int8",

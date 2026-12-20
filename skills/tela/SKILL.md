@@ -36,10 +36,10 @@ Six subcommands:
 
 - `tela render [flags]` — generate a still, video, batch (`--guides list.txt`), or storyboard (`--shots @board.json`).
 - `tela refmod --ref <path>[:size] ... -o <name|path>` — pre-encode references into reusable `.safetensors` latents.
-- `tela serve [--listen 127.0.0.1:8765] [--api-key <key> | --api-key-file <path>] [render-defaults]` — persistent HTTP/JSON server keeping weights and caches warm (when auth is enabled via flag or `TELA_API_KEY`, pass `-H "Authorization: Bearer <key>"` or `-H "x-api-key: <key>"` on `/v1/*` and `/free` requests).
+- `tela serve [--listen 127.0.0.1:8765 | --port N] [--api-key <key> | --api-key-file <path>] [--start-free] [--idle-unload-seconds N] [render-defaults]` — persistent HTTP/JSON server keeping weights and caches warm (when auth is enabled via flag or `TELA_API_KEY`, pass `-H "Authorization: Bearer <key>"` or `-H "x-api-key: <key>"` on `/v1/*` and `/free` requests).
 - `tela doctor [--json] [--device N] [--models dir]` — verify GPU arch, VRAM, host RAM, model roots, cache, and `ffmpeg`/`ffprobe`.
 - `tela quantize --in <ckpt> -o <out.safetensors> [--format int4|nvfp4] [flags]` — export quantized checkpoints.
-- `tela pull <recipe> [--models dir] [--quant <component>=<format>] [--yes] [--offline]` — fetch a recipe's weights into the write root (`tela pull --list` shows recipes, sizes, dests, and licenses). Variants may pin `rev` (default `main`), which selects `/resolve/<rev>/<path>` upstream.
+- `tela pull <recipe> [--models dir] [--quant <component>=<format>] [--gpu auto|off|sm_<n>] [--yes] [--offline]` — fetch a recipe's weights into the write root (`tela pull --list` shows recipes, sizes, dests, licenses and any per-architecture `auto` pack; `--gpu auto` fetches the pack matching the local card, `--quant` still wins, and without `--gpu` nothing changes). Variants may pin `rev` (default `main`), which selects `/resolve/<rev>/<path>` upstream.
 
 Universal `tela render` flags:
 
@@ -47,11 +47,14 @@ Universal `tela render` flags:
 |---|---|
 | `--checkpoint <file>` / `--preset <name>` | Select a diffusion checkpoint or named preset; omitting both auto-loads `presets/default.txt` (default checkpoint, 6-step Pika LoRA, knots, `spark=on`) and logs `default.txt (auto)` at startup |
 | `--lora <file[:strength[:fold\|branch\|ref]]\|none>` | Load LoRA (repeatable); `:fold` on INT8/BF16, `:branch` on INT4/NVFP4, `:ref` for reference-row adapters; duplicate `--lora` files are automatically deduplicated (last wins) with a warning — raise `:<strength>` (e.g. `--lora <file>:2.0`) instead of passing the same file twice |
-| `-i` / `--input` / `--ref <path[:size][:w<spec>]>` | Repeatable image, video, or audio input/reference (`-i`/`--input` aliases `--ref`) |
+| `-i` / `--input` / `--ref <path[:size\|:match\|:max][:w<spec>][:prompt]>` | Repeatable image, video, or audio input/reference (`-i`/`--input` aliases `--ref`); image-only `:match`/`:max` cap area/short edge without upscaling; `:w<spec>` scopes to 0-based windows; `:prompt` sends image/video to Qwen3-VL only (skipping VAE + DiT rows) |
+| `--dial <name\|path>[:strength[:hold]]` | Training-free steering vector (`dials/` then `loras/dials/`; `:hold` orthogonalizes other dials; `none` clears) |
 | `--controlnet <file[:strength[:start[:end]]]\|off\|none>` / `--control <image\|video\|off\|none>` | Model-agnostic ControlNet weights (`model_patches/`, defaults `1.0:0.0:1.0`) and guide media (video or still; supported models only, currently MiniMax-H3 video INT8/BF16) |
-| `--upscaler <name\|path\|off>[:x<f>][:quant=int8\|bf16][:vae=<p>][:<k>=<v>]` | Standalone or chained 2D/3D upscaler (`relayvsr`, `relayvsr-x2`, `seedvr2`, `seedvr2-7b`); standalone omits `--checkpoint`/`--prompt` and preserves native FPS + audio |
+| `--upscaler <name\|path\|off>[:x<f>][:quant=auto\|int8\|bf16\|fp16][:vae=<p>][:<k>=<v>]` | Standalone or chained 2D/3D upscaler (`relayvsr`, `relayvsr-x2`, `relayvsr-x4`, `seedvr2`, `seedvr2-7b`); standalone omits `--checkpoint`/`--prompt` and preserves native FPS + audio |
+| `--latent-upscaler <name\|path\|none>[:<S1>+<S2>\|:denoise=<d>][:steps=<n>][:sampler=<name>][:size=<WxH>\|:x<f>]` | Two-stage H3 latent upscaler (`latent_upscale_models/`), same-size `none:denoise=<d>` refine, or auto-detected TaoMate-RefVSR 2K upsampler |
+| `--spectral [off\|on\|speed][:<delta>[:<min_scale>]\|:<schedule>]` | Coarse-to-fine DCT diffusion (`speed` also shrinks dense refs on coarse steps when `>= 10%` of tokens) |
 | `--prompt <text\|@file>` | Prompt text or `@/abs/prompt.txt` (CLI only; HTTP endpoints take literal strings) |
-| `--size <WxH\|Xmp>` / `--frames <N>` | Output resolution (multiples of 32) and frame count (`1` for stills) |
+| `--size <WxH\|Xmp>` / `--frames <N>` | Output resolution (multiples of 32 on H3, multiples of 16 on Ideogram 4.6) and frame count (`1` for stills) |
 | `--audio <forced\|generate\|none\|path>[:<start>-<end>]` | Reuse guide audio (`forced`), synthesize audio (`generate`), mute (`none`), or attach an audio file; append `:<start>-<end>` with `s`/`ms` units for partial dialogue locks (`MiniMaxH3DialogueAudioLock` parity) keeping `[start, end)` sample-exact while regenerating ambience/SFX around it (e.g. `--audio voice.wav:0.4s-2.8s`, `--audio voice.wav:400ms-2800ms`, or `--audio forced:0.4s-2.8s` with a guide/`--canvas` video) |
 | `--dub <video\|off>` | Lossless `-c:v copy` video-to-audio dubbing (skips Video VAE decode, defaults to `--audio generate`; see [`tasks/minimax-h3/v2v-edit.md`](tasks/minimax-h3/v2v-edit.md)) |
 | `--extend <clip>[:<frames>][:at=<idx>][:no-audio][:soft]` | Seamless multi-frame video+audio clip continuation (defaults to locked mask-bridge at frame `0` with audio; see [`tasks/minimax-h3/long-video.md`](tasks/minimax-h3/long-video.md)) |
@@ -60,7 +63,9 @@ Universal `tela render` flags:
 | `--text-encoder <path>` / `--plato-key <path>` | Override Qwen3-VL encoder (auto-sizes `2B/4B/8B/32B` `.safetensors` or HF directory); pair smaller encoders (`hidden != 5120`) with a calibrated Plato Key `.safetensors` (standard `weight`/`mu_x`/`mu_y` + `weight_vision` or Procrustes `R` schema, optional `token0_sink`; mint custom keys with `tools/calibrate_plato_key.py`) |
 | `--snapback <on\|off>` / `--vae <path>` | Ideogram 4.6 dev pixel-exact background preservation on `--ref` edits (default `on` when output size matches `ref[0]`; pass `off` for global restyles or multi-ref fusion) and optional explicit Flux.2 VAE path (auto-discovered in `vae/`) |
 | `--spark <on\|off>` | Block-sparse top-k attention for long videos and high-res stills |
-| `-o <path>` / `--name <tmpl>` / `--seed <N\|-1>` | Output file or folder (auto-created; omit `-o` for `~/tela-output/`); `--seed` defaults to `0` (`-1` or `random` picks a random 32-bit seed) |
+| `--stop-after-step <k>` / `--stop-preview <path.mp4>` / `--resume-step <k>` | Early-stop H3 at step `k` into `-o <latent.safetensors>` (with optional confirmation `.mp4` preview) and resume on the original sigma tail via `--canvas <latent.safetensors> --resume-step <k>` |
+| `--save-request <path.safetensors>` / `--dry-run` | Save resolved Qwen3-VL conditioning for `--request` replay; `--dry-run` validates options and prints the plan without rendering |
+| `-o <path>` / `--name <tmpl>` / `--seed <N\|-1\|random>` | Output file or folder (auto-created; omit `-o` for `~/tela-output/`); `--seed` defaults to random (`0`, `-1`, or `random` pick a random 32-bit seed; pass `>= 1` for deterministic) |
 | `--video-codec <libx264\|h264_nvenc\|auto>` / `--video-preset <preset>` | H.264 encoder and speed preset for `.mp4` output; defaults to bit-exact `libx264`. For fast GPU encoding, use `--video-codec h264_nvenc --video-preset p4` at `47.23 dB` PSNR vs `libx264`, or `auto` for NVENC with `libx264` fallback |
 | `--metadata <embed\|sidecar\|none>` / `--from <file>` | Control replayable `RenderSpec` metadata (`embed` default inside PNG/MP4/safetensors, `sidecar` `<out>.json`, or `none` for clean uploads); `--from <file>` recreates a render 1:1 with any explicit CLI flags overriding loaded fields |
 
@@ -78,15 +83,15 @@ Bare filenames resolve in order:
 4. HuggingFace Hub cache (`$HF_HUB_CACHE` → `$HF_HOME/hub` → `$XDG_CACHE_HOME/huggingface/hub` → `~/.cache/huggingface/hub`) — read-only fallback after ComfyUI for bare filenames, `org/repo[@rev][/subpath]`, and `hf://` / `huggingface.co` URL cache hits (`HF_HUB_CACHE=off` or `HF_HOME=off` disables).
 5. Explicit paths (`/abs/...`, `./...`) load directly with zero search.
 
-Expected subfolders under a root: `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `model_patches/`, `refmods/`, `plato_keys/`.
+Expected subfolders under a root: `diffusion_models/`, `text_encoders/`, `vae/`, `vae_approx/`, `upscale_models/`, `latent_upscale_models/`, `loras/`, `model_patches/`, `dials/`, `refmods/`, `plato_keys/`.
 
 ## Universal golden rules
 
 1. **Read both the model guide and the task playbook.** `models/` holds prompting syntax, checkpoints, presets, and schedules; `tasks/` holds CLI workflows and engine guards.
 2. **Keep the live terminal HUD on.** Never pass `--preview off`; leave `--preview auto` (default) or `--preview on`.
 3. **Run `tela doctor` first on an unfamiliar machine.** Verify GPU architecture, VRAM/RAM, installed models, and `ffmpeg`/`ffprobe` before rendering.
-4. **Default to INT8 (`--quant dit=int8 --quant text=int8`) and match LoRA mode to checkpoint precision.** Use INT8 + `:fold` LoRAs (`0 ms` overhead) by default unless the user asks for optional low-VRAM 4-bit quantization (`dit=w4a8` / `dit=nvfp4`, which require `:branch`). Passing `--quant text=int8` explicitly keeps INT8 even when 4-bit text encoders are installed on disk. `:ref` runs a runtime reference-row branch (works on INT8, INT4, and NVFP4). Default `--cfg` is `1.0` and default `--seed` is `0` (`--seed -1` for random).
-5. **Respect geometry and non-overwrite behavior.** Explicit `WxH` must be positive multiples of 32. Image extensions (`.png`, `.jpg`, `.jpeg`, `.webp`) auto-set `--frames 1` and disable audio. Existing `-o` files auto-bump (`name_00001.ext`) unless `TELA_OVERWRITE=1`.
+4. **Default to INT8 (`--quant dit=int8 --quant text=int8`) and match LoRA mode to checkpoint precision.** Use INT8 + `:fold` LoRAs (`0 ms` overhead) by default unless the user asks for optional low-VRAM 4-bit quantization (`dit=w4a8` / `dit=nvfp4`, which require `:branch`). Passing `--quant text=int8` explicitly keeps INT8 even when 4-bit text encoders are installed on disk. `:ref` runs a runtime reference-row branch (works on INT8, INT4, and NVFP4). Default `--cfg` is `1.0` and default `--seed` is random (`0`, `-1`, or `random`; pass `>= 1` for deterministic).
+5. **Respect geometry and non-overwrite behavior.** Explicit `WxH` must be positive multiples of 32 on H3 (multiples of 16 on Ideogram 4.6). Image extensions (`.png`, `.jpg`, `.jpeg`, `.webp`) auto-set `--frames 1` and disable audio. Existing `-o` files auto-bump (`name_00001.ext`) unless `TELA_OVERWRITE=1`.
 6. **Never pass `--steps` and `--knots` together.** They are mutually exclusive and last flag wins.
 
 ## Quick install, `tela doctor` & environment variables
@@ -101,4 +106,4 @@ Environment variables (CLI flags always override env):
 
 - `TELA_MODELS` (`~/.tela/models`), `COMFYUI_MODELS` (`~/ComfyUI/models`, `off` disables), `HF_HUB_CACHE` / `HF_HOME` (`~/.cache/huggingface/hub`, `off` disables), `TELA_CACHE` (`~/.cache/tela`)
 - `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME` (`%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%`), `TELA_OVERWRITE` (`0`)
-- `TELA_CRF` (`16`, `0..51`), `TELA_VIDEO_CODEC` (`libx264`, `h264_nvenc`, or `auto`), `TELA_VIDEO_PRESET` (`p1..p7` or `x264` preset), `TELA_VRAM_BUDGET` (`auto`), `TELA_RAM_BUDGET` (`auto`), `TELA_SPILL_DIR`, `TELA_GPU_LIMIT` (`100`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto`), `TELA_API_KEY` (optional `tela serve` auth key), `TELA_OFFLINE` (`0`, disable URL downloads), `HF_TOKEN` / `CIVITAI_TOKEN` (optional gated URL auth), `NO_COLOR`
+- `TELA_CRF` (`16`, `0..51`), `TELA_VIDEO_CODEC` (`libx264`, `h264_nvenc`, or `auto`), `TELA_VIDEO_PRESET` (`p1..p7` or `x264` preset), `TELA_VRAM_BUDGET` (`auto`), `TELA_RAM_BUDGET` (`auto`), `TELA_SPILL_DIR` (`$TELA_CACHE/spill`), `TELA_GPU_LIMIT` (`100`), `TELA_PRELOAD_CODECS` (`off`; `on` in `serve`), `TELA_STRICT_FASTPATH` (`off`), `TELA_PREVIEW_PROTO` (`auto`), `TELA_API_KEY` (optional `tela serve` auth key), `TELA_OFFLINE` (`0`, disable URL downloads), `HF_ENDPOINT` (`https://huggingface.co`), `TELA_RECIPES` (`presets/recipes.json`), `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` / `CIVITAI_TOKEN` (optional gated URL auth), `NO_COLOR`

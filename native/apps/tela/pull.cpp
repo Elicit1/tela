@@ -5,9 +5,12 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "engine/options.h"
+#include "gpu/profile.h"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstdint>
 #include <filesystem>
@@ -27,12 +30,15 @@ namespace fs = std::filesystem;
 using json = nlohmann::json;
 
 constexpr const char* k_pull_usage =
-    "usage: tela pull <recipe> [--models <dir>] [--quant <component>=<format> ...] [--yes] [--offline]\n"
+    "usage: tela pull <recipe> [--models <dir>] [--quant <component>=<format> ...] [--gpu auto|off|sm_<n>] [--yes]\n"
+    "                 [--offline]\n"
     "       tela pull --list\n"
     "       Recipes live in presets/recipes.json. Each entry names a Hugging Face repo, a file, the dest under the\n"
     "       models root, the upstream LFS sha256 and the byte count. --quant picks an alternate weight file for one\n"
     "       component (dit, text, vae-video, vae-audio); --models overrides the write root; --offline verifies what\n"
     "       is on disk without touching the network; --yes skips the confirmation prompt (required when not a TTY).\n"
+    "       --gpu auto takes the recipe's per-architecture pack that matches the local card (off, the default, keeps\n"
+    "       the recipe default; sm_<n> pins a class, e.g. sm_89, when fetching for another box); --quant still wins.\n"
     "env:   HF_TOKEN (optional bearer token), HF_ENDPOINT (default https://huggingface.co, e.g. https://hf-mirror.com),\n"
     "       TELA_RECIPES (override the recipes.json path)\n";
 
@@ -52,6 +58,8 @@ bool is_sha256_hex(const std::string& value) {
     if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
   return true;
 }
+
+constexpr std::string_view k_arch_classes[] = {"turing", "ampere", "ada", "blackwell"};
 
 bool is_name_char(char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
@@ -122,6 +130,22 @@ Component parse_component(const json& obj, const std::string& where) {
   bool has_default = false;
   for (const Variant& v : c.variants) has_default = has_default || v.format == c.default_format;
   if (!has_default) throw std::runtime_error("pull: " + where + ".default '" + c.default_format + "' is not a variant");
+  if (obj.contains("auto")) {
+    if (!obj["auto"].is_object())
+      throw std::runtime_error("pull: " + where + ".auto must map an architecture class to a format");
+    for (auto it = obj["auto"].begin(); it != obj["auto"].end(); ++it) {
+      const std::string at = where + ".auto." + it.key();
+      if (std::find(std::begin(k_arch_classes), std::end(k_arch_classes), it.key()) == std::end(k_arch_classes))
+        throw std::runtime_error("pull: " + at + " names an unknown architecture (turing, ampere, ada, blackwell)");
+      if (!it.value().is_string() || it.value().get<std::string>().empty())
+        throw std::runtime_error("pull: " + at + " must be a format name");
+      const std::string format = it.value().get<std::string>();
+      bool known = false;
+      for (const Variant& v : c.variants) known = known || v.format == format;
+      if (!known) throw std::runtime_error("pull: " + at + " '" + format + "' is not a variant");
+      c.auto_pack.push_back({it.key(), format});
+    }
+  }
   return c;
 }
 
@@ -190,14 +214,39 @@ struct Plan {
   bool present = false;
 };
 
+enum class GpuMode { off, auto_detect, pinned };
+
+struct GpuSpec {
+  GpuMode mode = GpuMode::off;
+  int cc = 0;
+};
+
 struct PullCli {
   std::vector<std::pair<std::string, std::string>> quant;
   fs::path models;
   std::string recipe;
+  GpuSpec gpu;
   bool list = false;
   bool yes = false;
   bool offline = false;
 };
+
+GpuSpec parse_gpu(std::string_view raw) {
+  const std::string_view trimmed = parse::trim(raw);
+  const std::string low = parse::ascii_lower(trimmed);
+  if (low == "off") return {GpuMode::off, 0};
+  if (low == "auto") return {GpuMode::auto_detect, 0};
+  if (low.starts_with("sm_") && low.size() > 3) {
+    const std::string_view digits = std::string_view(low).substr(3);
+    bool all_digits = true;
+    for (const char c : digits) all_digits = all_digits && (c >= '0' && c <= '9');
+    int cc = 0;
+    const auto [stop, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), cc);
+    if (all_digits && ec == std::errc{} && stop == digits.data() + digits.size() && cc > 0)
+      return {GpuMode::pinned, cc};
+  }
+  bad("pull: --gpu wanted auto, off or sm_<n>, got '" + std::string(trimmed) + "'");
+}
 
 void require_no_value(const std::string& key, const std::optional<std::string>& eq) {
   if (eq) bad("pull: --" + key + " takes no value, got --" + key + "=" + *eq);
@@ -226,6 +275,8 @@ PullCli parse_args(const std::vector<std::string>& args) {
       const std::string value = cur.need(key, eq);
       if (parse::trim(value).empty()) bad("pull: --models needs a directory, got an empty value");
       cli.models = parse::path_from_utf8(value);
+    } else if (key == "gpu") {
+      cli.gpu = parse_gpu(cur.need(key, eq));
     } else if (key == "quant") {
       const std::string spec = cur.need(key, eq);
       const std::size_t at = spec.find('=');
@@ -242,31 +293,53 @@ void print_list(const std::vector<Recipe>& recipes) {
     std::printf("%s\n", r.name.c_str());
     if (!r.description.empty()) std::printf("  %s\n", r.description.c_str());
     std::printf("  license: %s (%s)\n", r.license_name.c_str(), r.license_url.c_str());
-    for (const Component& c : r.components)
+    for (const Component& c : r.components) {
       for (const Variant& v : c.variants)
         std::printf("  %-10s %-8s %10s  %s%s\n", c.name.c_str(), v.format.c_str(), human_bytes(v.bytes).c_str(),
                     v.dest.c_str(), v.format == c.default_format ? "  (default)" : "");
+      std::string pack;
+      for (const ArchPick& pick : c.auto_pack) pack += (pack.empty() ? "" : ", ") + pick.arch + "=" + pick.format;
+      if (!pack.empty()) std::printf("  %-10s auto: %s\n", c.name.c_str(), pack.c_str());
+    }
   }
-  std::printf("\nfetch with: tela pull <recipe> [--quant <component>=<format> ...]\n");
+  std::printf("\nfetch with: tela pull <recipe> [--quant <component>=<format> ...] [--gpu auto|off|sm_<n>]\n");
 }
 
-std::vector<Plan> build_plan(const Recipe& recipe, const PullCli& cli, const fs::path& root, std::uint64_t& missing) {
+std::vector<Plan> build_plan(const Recipe& recipe, const PullCli& cli, const fs::path& root, std::string_view arch,
+                             std::uint64_t& missing) {
   std::vector<Plan> plan;
   for (const Component& c : recipe.components) {
     std::string format;
     for (const auto& [name, fmt] : cli.quant)
       if (name == c.name) format = fmt;
     Plan entry;
-    entry.item = select(recipe, c, format);
+    entry.item = select(recipe, c, resolve_format(c, format, arch));
     entry.dest = child_path(root, entry.item.variant->dest);
     entry.present = existing_matches(*entry.item.variant, entry.dest);
     if (!entry.present) missing += entry.item.variant->bytes;
-    std::printf("  %-10s %-8s %10s  %s%s\n", c.name.c_str(), entry.item.variant->format.c_str(),
+    const bool packed = format.empty() && !arch.empty() && entry.item.variant->format != c.default_format;
+    std::printf("  %-10s %-8s %10s  %s%s%s\n", c.name.c_str(), entry.item.variant->format.c_str(),
                 human_bytes(entry.item.variant->bytes).c_str(), entry.item.variant->dest.c_str(),
-                entry.present ? "  [ok]" : "  [fetch]");
+                entry.present ? "  [ok]" : "  [fetch]",
+                packed ? ("  (auto " + std::string(arch) + ")").c_str() : "");
     plan.push_back(std::move(entry));
   }
   return plan;
+}
+
+std::string detect_arch(const GpuSpec& gpu) {
+  switch (gpu.mode) {
+    case GpuMode::off: return {};
+    case GpuMode::pinned: return arch_name(gpu.cc);
+    case GpuMode::auto_detect:
+      try {
+        return arch_name(gpu::read(0).cc);
+      } catch (const std::exception&) {
+        std::printf("pull: no CUDA device on this host, keeping the recipe defaults\n");
+        return {};
+      }
+  }
+  return {};
 }
 
 void download(const Variant& variant, const fs::path& dest) {
@@ -332,6 +405,21 @@ Item select(const Recipe& recipe, const Component& component, std::string_view f
   for (const Variant& v : component.variants) available += (available.empty() ? "" : "|") + v.format;
   throw std::runtime_error("pull: recipe " + recipe.name + " has no " + component.name + " format '" + want +
                            "' (available: " + available + ")");
+}
+
+std::string arch_name(int cc) {
+  if (cc == 120 || cc == 121) return "blackwell";
+  if (cc == 89) return "ada";
+  if (cc == 86) return "ampere";
+  if (cc == 75) return "turing";
+  return {};
+}
+
+std::string resolve_format(const Component& component, std::string_view explicit_format, std::string_view arch) {
+  if (!explicit_format.empty()) return std::string(explicit_format);
+  for (const ArchPick& pick : component.auto_pack)
+    if (pick.arch == arch && !arch.empty()) return pick.format;
+  return component.default_format;
 }
 
 std::string endpoint(std::string_view raw) {
@@ -460,10 +548,14 @@ int run(const std::vector<std::string>& args) {
   }
   const fs::path root = parse::writable_models_dir(cli.models);
   if (root.empty()) throw std::runtime_error("pull: cannot resolve a models root; pass --models <dir>");
+  const std::string arch = detect_arch(cli.gpu);
   std::printf("pull: recipe %s into %s (%s)\n", recipe.name.c_str(), parse::utf8_from_path(root).c_str(),
               endpoint(os::env_var("HF_ENDPOINT")).c_str());
+  if (cli.gpu.mode != GpuMode::off)
+    std::printf("  gpu        %s%s\n", arch.empty() ? "no class" : arch.c_str(),
+                arch.empty() ? ", keeping the recipe defaults" : " class, so its auto entries win over the defaults");
   std::uint64_t missing = 0;
-  const std::vector<Plan> plan = build_plan(recipe, cli, root, missing);
+  const std::vector<Plan> plan = build_plan(recipe, cli, root, arch, missing);
   if (missing == 0) {
     std::printf("pull: all %zu files already present, nothing to fetch\n  license: %s (%s)\n", plan.size(),
                 recipe.license_name.c_str(), recipe.license_url.c_str());

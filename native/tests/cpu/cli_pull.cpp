@@ -38,7 +38,7 @@ std::string fixture() {
       "description": "fixture",
       "license": {"name": "MIT", "url": "https://example.com/license"},
       "components": [
-        {"name": "dit", "default": "int8", "variants": [
+        {"name": "dit", "default": "int8", "auto": {"ada": "int4"}, "variants": [
           {"format": "int8", "repo": "org/repo", "path": "dit/int8.safetensors",
            "dest": "diffusion_models/int8.safetensors", "sha256": "PLACEHOLDER_A", "bytes": 1024},
           {"format": "int4", "repo": "org/repo", "path": "dit/int4.safetensors",
@@ -142,6 +142,28 @@ int main() {
             "a rev with separators is rejected");
   });
 
+  step("pack_resolution", [] {
+    const std::vector<Recipe> recipes = cli::pull::parse_recipes(hashed_fixture());
+    const Recipe& recipe = cli::pull::find_recipe(recipes, "test");
+    const Component& dit = recipe.components[0];
+    const Component& text = recipe.components[1];
+    require(dit.auto_pack.size() == 1 && dit.auto_pack[0].arch == "ada" && dit.auto_pack[0].format == "int4",
+            "the auto pack is parsed");
+    require(text.auto_pack.empty(), "a component without an auto map carries no pack");
+    require(cli::pull::resolve_format(dit, "", "ada") == "int4", "the listed class takes the pack");
+    require(cli::pull::resolve_format(dit, "", "ampere") == "int8", "an unlisted class keeps the default");
+    require(cli::pull::resolve_format(dit, "", "") == "int8", "no pack requested keeps the default");
+    require(cli::pull::resolve_format(dit, "int8", "ada") == "int8", "--quant wins over the pack");
+    require(cli::pull::select(recipe, dit, cli::pull::resolve_format(dit, "", "ada")).variant->dest ==
+                "diffusion_models/int4.safetensors",
+            "the pack reaches a variant");
+    require(cli::pull::arch_name(86) == "ampere" && cli::pull::arch_name(89) == "ada", "arch classes");
+    require(cli::pull::arch_name(120) == "blackwell" && cli::pull::arch_name(75) == "turing", "arch classes 2");
+    require(cli::pull::arch_name(80).empty(), "unsupported sm_80 keeps the default");
+    require(cli::pull::arch_name(90).empty() && cli::pull::arch_name(100).empty(),
+            "hopper and an unmapped blackwell part keep the default");
+  });
+
   step("parse_rejects", [] {
     require(error_of([] { cli::pull::parse_recipes("{oops}"); }).find("not valid JSON") != std::string::npos, "bad json");
     require(error_of([] { cli::pull::parse_recipes("{}"); }).find("recipes") != std::string::npos, "no recipes map");
@@ -191,6 +213,20 @@ int main() {
             "backslash dest");
 
     require(error_of([&] { cli::pull::parse_recipes(hashed_fixture(sha("a"), sha("b"), sha("c"))); }).empty(), "ok");
+
+    require(error_of([] {
+              std::string text = hashed_fixture();
+              text = replaced(text, "\"ada\": \"int4\"", "\"hopper\": \"int4\"");
+              cli::pull::parse_recipes(text);
+            }).find("unknown architecture") != std::string::npos,
+            "an unknown arch class is rejected");
+
+    require(error_of([] {
+              std::string text = hashed_fixture();
+              text = replaced(text, "\"ada\": \"int4\"", "\"ada\": \"int2\"");
+              cli::pull::parse_recipes(text);
+            }).find("is not a variant") != std::string::npos,
+            "a pack format must exist");
 
     require(error_of([] {
               std::string text = hashed_fixture();
@@ -413,18 +449,57 @@ int main() {
             "boolean flags reject =value");
     require(error_of([&] { cli::pull::run({"test", "--models", ""}); }).find("needs a directory") != std::string::npos,
             "an empty --models is rejected");
+    require(error_of([&] { cli::pull::run({"test", "--gpu", "hopper"}); }).find("wanted auto, off or sm_<n>") !=
+                std::string::npos,
+            "--gpu rejects a non-arch value");
+    require(error_of([&] { cli::pull::run({"test", "--gpu", "sm_99999999999999999999"}); })
+                .find("wanted auto, off or sm_<n>") != std::string::npos,
+            "--gpu rejects overflowing sm_<n> cleanly");
+    require(error_of([&] { cli::pull::run({"test", "--gpu", "sm_0"}); }).find("wanted auto, off or sm_<n>") !=
+                std::string::npos,
+            "--gpu rejects non-positive sm_0");
+    const std::string forced =
+        error_of([&] { cli::pull::run({"--offline", "test", "--gpu", "sm_89", "--models", models.string()}); });
+    require(forced.find("--offline") != std::string::npos, "a pinned class reaches the same gate: " + forced);
+    const std::string auto_upper =
+        error_of([&] { cli::pull::run({"--offline", "test", "--gpu", "AUTO", "--models", models.string()}); });
+    require(auto_upper.find("--offline") != std::string::npos, "case-insensitive AUTO reaches offline gate: " + auto_upper);
+    const std::string sm_upper =
+        error_of([&] { cli::pull::run({"--offline", "test", "--gpu", "SM_89", "--models", models.string()}); });
+    require(sm_upper.find("--offline") != std::string::npos, "case-insensitive SM_89 reaches offline gate: " + sm_upper);
+    const std::string off_flag =
+        error_of([&] { cli::pull::run({"--offline", "test", "--gpu", "off", "--models", models.string()}); });
+    require(off_flag.find("--offline") != std::string::npos, "--gpu off reaches offline gate: " + off_flag);
   });
 
   step("offline_passes", [] {
     ScratchDir dir("present");
     const fs::path models = dir.dir / "models";
-    const std::string hash_dit = write_blob(models / "diffusion_models" / "int8.safetensors", 1024, 'a');
+    const fs::path dit_int8 = models / "diffusion_models" / "int8.safetensors";
+    const fs::path dit_int4 = models / "diffusion_models" / "int4.safetensors";
+    const std::string hash_dit = write_blob(dit_int8, 1024, 'a');
+    const std::string hash_dit_int4 = write_blob(dit_int4, 512, 'd');
     const std::string hash_text = write_blob(models / "text_encoders" / "int8.safetensors", 2048, 'b');
     const fs::path recipes = dir.dir / "recipes.json";
-    write_text(recipes, hashed_fixture(hash_dit, sha("b"), hash_text));
+    write_text(recipes, hashed_fixture(hash_dit, hash_dit_int4, hash_text));
     const EnvGuard guard("TELA_RECIPES", recipes.string());
+
+    fs::remove(dit_int4);
     require(cli::pull::run({"--offline", "test", "--models", models.string()}) == 0,
             "offline passes when every file on disk matches the manifest");
+    require(cli::pull::run({"--offline", "test", "--gpu", "off", "--models", models.string()}) == 0,
+            "--gpu off keeps recipe defaults");
+    require(error_of([&] { cli::pull::run({"--offline", "test", "--gpu", "SM_89", "--models", models.string()}); })
+                .find("--offline") != std::string::npos,
+            "SM_89 demands the ada int4 pack, not the int8 default");
+
+    write_blob(dit_int4, 512, 'd');
+    fs::remove(dit_int8);
+    require(cli::pull::run({"--offline", "test", "--gpu", "SM_89", "--models", models.string()}) == 0,
+            "case-insensitive SM_89 resolves the ada pack");
+    require(error_of([&] { cli::pull::run({"--offline", "test", "--gpu", "off", "--models", models.string()}); })
+                .find("--offline") != std::string::npos,
+            "--gpu off still demands the int8 default");
   });
 
   return status;
