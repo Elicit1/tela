@@ -232,6 +232,8 @@ std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st) {
   ms.requires_prompt = false;
   ms.is_upscaler = true;
   ms.supports_image = true;
+  ms.supports_streaming_source = true;
+  ms.supports_streaming_sink = true;
   return ms;
 }
 

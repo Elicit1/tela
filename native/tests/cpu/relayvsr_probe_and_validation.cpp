@@ -198,8 +198,9 @@ void test_non_poisoning_probe() {
   require(arch->depth == 2 && arch->dim == 256 && arch->heads == 2, "arch dims");
   require(arch->weight_format == linear::Format::int8, "int8 detected");
   const auto ms = probe_model_spec(st_i8);
-  require(ms.has_value() && ms->is_upscaler && ms->supports_video && ms->supports_image && !ms->requires_prompt,
-          "ModelSpec flags");
+  require(ms.has_value() && ms->is_upscaler && ms->supports_video && ms->supports_image && !ms->requires_prompt &&
+              ms->supports_streaming_source && ms->supports_streaming_sink,
+          "ModelSpec flags including streaming source/sink");
 
   const fs::path pfx_bf16 = td.dir / "relayvsr_x2_pfx.safetensors";
   write_synthetic_dit(pfx_bf16, "model.diffusion_model.", 2, false);

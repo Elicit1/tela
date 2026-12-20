@@ -1,8 +1,11 @@
 #pragma once
 
+#include "core/os.h"
 #include "tela/engine.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -37,8 +40,159 @@ struct Clip {
 struct ClipProbe {
   int width = 0, height = 0;
   double fps = 0;
+  int fps_num = 0, fps_den = 0;
+  std::int64_t nb_frames = 0;
   bool has_audio = false;
   int audio_rate = 0;
+  std::string audio_codec;
+};
+
+struct AudioSpan {
+  const float* pcm = nullptr;
+  int samples = 0;
+  int rate = 0;
+};
+
+enum class AudioSourceKind : std::uint8_t {
+  none,
+  copy_from_file,
+  pcm_f32,
+};
+
+struct VideoAudioSource {
+  AudioSourceKind kind = AudioSourceKind::none;
+  std::filesystem::path src_file;
+  std::string src_codec;
+  AudioSpan pcm{};
+};
+
+struct FrameSource {
+  virtual ~FrameSource() = default;
+  virtual int width() const noexcept = 0;
+  virtual int height() const noexcept = 0;
+  virtual int frame_count() const noexcept = 0;
+  virtual double fps() const noexcept = 0;
+  virtual int fps_num() const noexcept { return 0; }
+  virtual int fps_den() const noexcept { return 0; }
+  virtual bool read_frame(std::uint8_t* dst_rgb) = 0;
+  virtual void reset() = 0;
+  virtual void close() noexcept {}
+};
+
+struct FrameSink {
+  virtual ~FrameSink() = default;
+  virtual void open(int width, int height, int expected_frames, double fps,
+                    const VideoAudioSource& audio = {}, int fps_num = 0, int fps_den = 0) = 0;
+  virtual void write_frame(const std::uint8_t* rgb) = 0;
+  virtual void finish() = 0;
+};
+
+class MemoryFrameSource final : public FrameSource {
+ public:
+  MemoryFrameSource(const std::uint8_t* rgb, int frames, int width, int height, double fps = 24.0,
+                    int fps_num = 0, int fps_den = 0);
+
+  int width() const noexcept override { return width_; }
+  int height() const noexcept override { return height_; }
+  int frame_count() const noexcept override { return frames_; }
+  double fps() const noexcept override { return fps_; }
+  int fps_num() const noexcept override { return fps_num_; }
+  int fps_den() const noexcept override { return fps_den_; }
+  bool read_frame(std::uint8_t* dst_rgb) override;
+  void reset() override { cursor_ = 0; }
+
+ private:
+  const std::uint8_t* rgb_ = nullptr;
+  int frames_ = 0;
+  int width_ = 0;
+  int height_ = 0;
+  double fps_ = 24.0;
+  int fps_num_ = 0;
+  int fps_den_ = 0;
+  std::size_t frame_bytes_ = 0;
+  int cursor_ = 0;
+};
+
+class VideoReader final : public FrameSource {
+ public:
+  explicit VideoReader(std::filesystem::path path, const std::atomic<bool>* cancel = nullptr);
+  ~VideoReader() noexcept override;
+  VideoReader(const VideoReader&) = delete;
+  VideoReader& operator=(const VideoReader&) = delete;
+  VideoReader(VideoReader&& other) noexcept;
+  VideoReader& operator=(VideoReader&& other) noexcept;
+
+  int width() const noexcept override { return probe_.width; }
+  int height() const noexcept override { return probe_.height; }
+  int frame_count() const noexcept override;
+  double fps() const noexcept override { return probe_.fps; }
+  int fps_num() const noexcept override { return probe_.fps_num; }
+  int fps_den() const noexcept override { return probe_.fps_den; }
+  const ClipProbe& probe() const noexcept { return probe_; }
+  const std::filesystem::path& path() const noexcept { return path_; }
+
+  bool read_frame(std::uint8_t* dst_rgb) override;
+  void reset() override;
+  void close() noexcept override;
+
+ private:
+  void spawn();
+
+  std::filesystem::path path_;
+  std::string ffmpeg_bin_;
+  ClipProbe probe_{};
+  std::size_t frame_bytes_ = 0;
+  const std::atomic<bool>* cancel_ = nullptr;
+  os::Process proc_;
+  bool open_ = false;
+  bool eof_ = false;
+};
+
+struct VideoWriterOptions {
+  VideoEncodeOptions encode{};
+  std::string metadata_comment;
+  std::filesystem::path save_last_frame_png;
+  VideoAudioSource default_audio{};
+  const std::atomic<bool>* cancel = nullptr;
+};
+
+class VideoWriter final : public FrameSink {
+ public:
+  explicit VideoWriter(std::filesystem::path output_path, VideoWriterOptions opts = {});
+  ~VideoWriter() noexcept override;
+  VideoWriter(const VideoWriter&) = delete;
+  VideoWriter& operator=(const VideoWriter&) = delete;
+  VideoWriter(VideoWriter&& other) noexcept;
+  VideoWriter& operator=(VideoWriter&& other) noexcept;
+
+  void open(int width, int height, int expected_frames, double fps,
+            const VideoAudioSource& audio = {}, int fps_num = 0, int fps_den = 0) override;
+  void write_frame(const std::uint8_t* rgb) override;
+  void finish() override;
+  void abort() noexcept;
+
+  bool is_open() const noexcept { return open_; }
+  bool is_finished() const noexcept { return finished_; }
+  int frames_written() const noexcept { return frames_written_; }
+  const std::string& resolved_codec() const noexcept { return resolved_codec_; }
+
+ private:
+  void cleanup_temps() noexcept;
+
+  std::filesystem::path output_path_;
+  VideoWriterOptions opts_{};
+  std::filesystem::path tmp_out_;
+  std::filesystem::path tmp_audio_;
+  std::string resolved_codec_;
+  int width_ = 0;
+  int height_ = 0;
+  std::size_t frame_bytes_ = 0;
+  int frames_written_ = 0;
+  os::Process proc_;
+  std::vector<std::uint8_t> last_frame_rgb_;
+  bool has_last_frame_ = false;
+  bool open_ = false;
+  bool finished_ = false;
 };
 
 struct Picture {
@@ -93,6 +247,8 @@ void remux_video_with_audio(const std::filesystem::path& src_video, const float*
                             const std::filesystem::path& out_path, std::string_view metadata_comment = {});
 void write_image(const tela_outputs& outputs, const std::filesystem::path& image,
                  std::string_view metadata_json = {}, int compression = -1);
+void write_png(const std::uint8_t* rgb, int width, int height, const std::filesystem::path& path,
+               std::string_view metadata_json = {});
 std::vector<std::uint8_t> encode_png(const std::uint8_t* rgb, int width, int height,
                                      std::string_view metadata_json = {});
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,

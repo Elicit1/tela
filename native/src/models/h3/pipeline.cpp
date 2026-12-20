@@ -709,6 +709,11 @@ class H3Pipeline final : public engine::Pipeline {
         s.name = parse::utf8_from_path(parse::path_from_utf8(s.eff.request).parent_path().filename());
       } else {
         models::h3::resolve_inputs(options_, model_, s);
+        if (!options_.skips_decode() && !s.eff_pack.is_lock_video && s.geometry.frames > 0 && s.geometry.height > 0 &&
+            s.geometry.width > 0) {
+          os::require_host_ram(os::checked_rgb_bytes(s.geometry.frames, s.geometry.height, s.geometry.width),
+                               "h3 decoded video frames");
+        }
         engine::Codecs& codecs = ensure_codecs(stream);
         stop_text_prefault();
         models::h3::run_conditioning_and_pack(options_, model_, codecs, cache_, stream, s, out);
@@ -1234,6 +1239,14 @@ class H3Pipeline final : public engine::Pipeline {
     if (s.relay.fn) {
       s.relay.base.dit_ms = dit_res.refiner_ms + std::accumulate(dit_res.step_ms.begin(), dit_res.step_ms.end(), 0.0);
       s.relay.emit(TELA_STAGE_DECODE_START);
+    }
+    if (!s.eff_pack.is_lock_video && dit_res.dwd_frames.empty() && s.request.video_t > 0 && s.request.video_h > 0 &&
+        s.request.video_w > 0) {
+      const int dec_frames = (s.request.video_t == 1 && !options_.image_vae.empty())
+                                 ? 1
+                                 : vae::Decoder::output_frames(s.request.video_t);
+      os::require_host_ram(os::checked_rgb_bytes(dec_frames, s.request.video_h * 16, s.request.video_w * 16),
+                           "h3 decoded video frames");
     }
     const auto mark = Clock::now();
     engine::Decoded decoded;

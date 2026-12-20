@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <new>
@@ -707,6 +708,47 @@ void set_host_ram_budget_bytes(std::size_t bytes) noexcept {
 
 void clear_host_ram_budget_bytes() noexcept {
   g_host_ram_budget_bytes.store(k_ram_budget_unset, std::memory_order_release);
+}
+
+std::size_t checked_rgb_bytes(int frames, int height, int width) {
+  if (frames <= 0 || height <= 0 || width <= 0)
+    throw std::invalid_argument("checked_rgb_bytes: dimensions must be positive");
+  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+  const std::size_t f = static_cast<std::size_t>(frames);
+  const std::size_t h = static_cast<std::size_t>(height);
+  const std::size_t w = static_cast<std::size_t>(width);
+  if (h > k_max / w) throw std::overflow_error("checked_rgb_bytes: pixel count overflows size_t");
+  const std::size_t pixels = h * w;
+  if (pixels > k_max / 3u) throw std::overflow_error("checked_rgb_bytes: frame bytes overflow size_t");
+  const std::size_t frame_bytes = pixels * 3u;
+  if (f > k_max / frame_bytes) throw std::overflow_error("checked_rgb_bytes: clip bytes overflow size_t");
+  return f * frame_bytes;
+}
+
+void require_host_ram(std::size_t need_bytes, std::string_view label, const HostMemInfo* mem_override) {
+  if (need_bytes == 0) return;
+  const HostMemInfo mem = mem_override ? *mem_override : host_mem_info();
+  const std::size_t headroom = host_alloc_headroom_bytes(mem);
+  if (need_bytes <= headroom) return;
+  constexpr double k_gib = double(std::size_t(1) << 30);
+  const std::size_t reserve = host_reserve_bytes(mem.total_bytes);
+  const std::size_t eff_avail = mem.effective_available_bytes();
+  std::string msg = std::format(
+      "{}: needs {:.2f} GiB host RAM, but only {:.2f} GiB headroom is available "
+      "(available={:.2f} GiB",
+      label.empty() ? std::string_view("host allocation") : label, double(need_bytes) / k_gib,
+      double(headroom) / k_gib, double(mem.available_bytes) / k_gib);
+  if (mem.commit_available_bytes < mem.available_bytes) {
+    msg += std::format(", commit_available={:.2f} GiB, effective={:.2f} GiB",
+                       double(mem.commit_available_bytes) / k_gib, double(eff_avail) / k_gib);
+  }
+  msg += std::format(", reserve={:.2f} GiB, total={:.2f} GiB", double(reserve) / k_gib,
+                     double(mem.total_bytes) / k_gib);
+  if (const std::size_t budget = host_ram_budget_bytes(); budget > 0) {
+    msg += std::format(", --ram-budget={:.2f} GiB", double(budget) / k_gib);
+  }
+  msg += "); shorten the clip, lower resolution, use a streaming upscaler, or raise --ram-budget";
+  throw std::runtime_error(msg);
 }
 
 bool prefers_nvme_spill(std::size_t need_bytes) noexcept {

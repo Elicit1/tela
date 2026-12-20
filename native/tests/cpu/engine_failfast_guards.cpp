@@ -453,6 +453,14 @@ void test_resident_codec_vram_guard() {
           "16 GiB GPU on 64 GiB WDDM host allows pageable 32B INT8 codec residency");
   require(os::plan_host_tier(text_32b_i8, text_32b_i8, host_24g_cap) == os::HostTier::disk,
           "24 GiB host RAM cap degrades 32B INT8 to disk");
+
+  const os::HostMemInfo host32{32 * GiB, 24 * GiB, 24 * GiB, 0};
+  const std::size_t huge_4k_clip = os::checked_rgb_bytes(3898, 2160, 3840);
+  for (const char* label : {"relayvsr materialized clip", "seedvr2 materialized clip", "h3 decoded video frames"}) {
+    const std::string err = check::error_of([&] { os::require_host_ram(huge_4k_clip, label, &host32); });
+    require(err.find(label) != std::string::npos && err.find("--ram-budget") != std::string::npos,
+            std::string("host RAM guard fails fast on 3898x3840x2160 for ") + label + ": " + err);
+  }
 }
 
 void test_ffmpeg_cli_preflight(const TempDir& tmp) {

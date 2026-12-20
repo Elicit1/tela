@@ -176,6 +176,8 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   const RefBundle refs = parse_refs(job.refs);
   check_audio_ref_mode(refs.audios.size(), job.options);
 
+  const fs::path out_path = parse::path_from_utf8(job.out);
+  const bool is_image_out = is_image_output_ext(out_path);
   const std::string req_model = !job.model.empty() ? job.model : find_option_value(job.options, "checkpoint");
   const std::string job_up = find_option_value(job.options, "upscaler");
   const std::string job_up_low = ascii_lower(job_up);
@@ -183,16 +185,33 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   const bool standalone_http_upscale =
       req_model.empty() &&
       (st.policy.startup_is_upscaler || (has_job_upscaler && job.prompt.empty() && !has_prompt_source(job.options)));
-  const LoadedRefs media = load_render_refs(refs, job.frames, standalone_http_upscale ? 0.0 : 24.0);
 
   std::string resolved_ckpt = standalone_http_upscale ? std::string{} : st.policy.startup_checkpoint;
   std::string target_family = standalone_http_upscale ? std::string{} : st.policy.startup_family;
+  std::optional<engine::ModelSpec> pre_spec;
   if (!req_model.empty() && ascii_lower(req_model) != "default" && ascii_lower(req_model) != "tela") {
     const fs::path ckpt_path = parse::resolve_model(req_model, "diffusion_models", st.model_roots, "checkpoint", true, false);
     resolved_ckpt = ckpt_path.string();
-    if (auto p = probe_cached(ckpt_path); p && p->family)
+    if (auto p = probe_cached(ckpt_path); p && p->family) {
       target_family = p->spec.family ? std::string(p->spec.family) : std::string(p->family->name);
+      pre_spec = p->spec;
+    }
+  } else if (standalone_http_upscale && has_job_upscaler) {
+    try {
+      const engine::UpscalerSpec us = engine::parse_upscaler_spec("upscaler", job_up);
+      const fs::path up_ckpt = engine::resolve_upscaler_path(us.checkpoint, st.model_roots, false);
+      if (auto p = probe_cached(up_ckpt)) pre_spec = p->spec;
+    } catch (...) {}
+  } else if (!st.policy.startup_checkpoint.empty()) {
+    if (auto p = probe_cached(parse::path_from_utf8(st.policy.startup_checkpoint))) pre_spec = p->spec;
   }
+
+  const bool has_single_video_guide = refs.guides.size() == 1 && refs.sheets.empty() && refs.audios.empty();
+  const bool pre_stream_source =
+      pre_spec && pre_spec->supports_streaming_source && !is_image_out && has_single_video_guide;
+  RefBundle eager_refs = refs;
+  if (pre_stream_source) eager_refs.guides.clear();
+  LoadedRefs media = load_render_refs(eager_refs, job.frames, standalone_http_upscale ? 0.0 : 24.0);
   std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
   if (!job.preview.empty()) eff.push_back("preview=" + job.preview);
   if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
@@ -210,6 +229,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
 
   OwnedOutput owned;
   double fps = double(k_default_video_fps);
+  bool streamed_output = false;
   {
     std::lock_guard<std::mutex> lk(st.render_mu);
     if (!st.engine) {
@@ -233,6 +253,37 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
       st.last_options = eff;
     }
 
+    const engine::ModelSpec live_spec = engine::active_model_spec(st.engine);
+    const std::optional<engine::ModelSpec> live_up_spec = engine::active_upscaler_spec(st.engine);
+    const bool can_stream_source =
+        live_spec.supports_streaming_source && !is_image_out && has_single_video_guide;
+    const bool can_stream_sink =
+        (live_up_spec ? live_up_spec->supports_streaming_sink : live_spec.supports_streaming_sink) &&
+        !is_image_out && dub_source_video(eff).empty();
+
+    const std::atomic<bool>* cancel = engine::cancel_flag(st.engine);
+    std::unique_ptr<engine::VideoReader> stream_reader;
+    if (can_stream_source) {
+      stream_reader = std::make_unique<engine::VideoReader>(refs.guides[0].path, cancel);
+    } else if (pre_stream_source && !refs.guides.empty()) {
+      media.clips.push_back(engine::read_clip(refs.guides[0].path, job.frames > 0 ? job.frames + 32 : 0,
+                                              standalone_http_upscale ? 0.0 : 24.0));
+      media.guide_views = make_guide_views(media.clips, refs.guides);
+    }
+
+    std::unique_ptr<engine::VideoWriter> stream_writer;
+    if (can_stream_sink) {
+      engine::VideoWriterOptions wopts;
+      wopts.encode = encode;
+      wopts.cancel = cancel;
+      if (!job.last_frame_out.empty()) wopts.save_last_frame_png = parse::path_from_utf8(job.last_frame_out);
+      if (stream_reader && stream_reader->probe().has_audio) {
+        wopts.default_audio = {engine::AudioSourceKind::copy_from_file, refs.guides[0].path,
+                               stream_reader->probe().audio_codec, {}};
+      }
+      stream_writer = std::make_unique<engine::VideoWriter>(out_path, std::move(wopts));
+    }
+
     const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
                                             job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
                                             job.prompt_neg, job.cfg);
@@ -251,27 +302,36 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
 
     st.vram_resident.store(true, std::memory_order_release);
     tela_outputs out{};
-    if (tela_render(st.engine, &inputs, &out)) throw std::runtime_error(tela_error(st.engine));
+    if (stream_reader || stream_writer) {
+      streamed_output = engine::render_stream(st.engine, inputs, {stream_reader.get(), stream_writer.get()}, out);
+      if (stream_reader) stream_reader->close();
+      if (stream_writer && streamed_output) stream_writer->finish();
+    } else {
+      if (tela_render(st.engine, &inputs, &out)) throw std::runtime_error(tela_error(st.engine));
+    }
     tela_output_spec ospec{};
     tela_get_output_spec(st.engine, &ospec);
     if (ospec.fps > 0.f) fps = double(ospec.fps);
-    owned = copy_output(out);
+    if (streamed_output) owned.meta = out;
+    else owned = copy_output(out);
   }
   const auto io0 = Clock::now();
-  write_output_media(owned.view(), job.out, encode, fps, {}, dub_source_video(eff), job.output_compression);
-  if (!job.last_frame_out.empty() && !owned.frames.empty() && owned.meta.frame_count > 0 && owned.meta.width > 0 &&
-      owned.meta.height > 0) {
-    tela_outputs last_view = owned.view();
-    const std::size_t fbytes = std::size_t(owned.meta.width) * std::size_t(owned.meta.height) * 3;
-    last_view.frames = owned.frames.data() + std::size_t(owned.meta.frame_count - 1) * fbytes;
-    last_view.frame_count = 1;
-    engine::write_image(last_view, parse::path_from_utf8(job.last_frame_out));
+  if (!streamed_output) {
+    write_output_media(owned.view(), job.out, encode, fps, {}, dub_source_video(eff), job.output_compression);
+    if (!job.last_frame_out.empty() && !owned.frames.empty() && owned.meta.frame_count > 0 && owned.meta.width > 0 &&
+        owned.meta.height > 0) {
+      tela_outputs last_view = owned.view();
+      const std::size_t fbytes = std::size_t(owned.meta.width) * std::size_t(owned.meta.height) * 3;
+      last_view.frames = owned.frames.data() + std::size_t(owned.meta.frame_count - 1) * fbytes;
+      last_view.frame_count = 1;
+      engine::write_image(last_view, parse::path_from_utf8(job.last_frame_out));
+    }
   }
   const tela_outputs& out = owned.meta;
   const double dit_ms = out.sample_ms;
   return RenderResult{job.out, since_ms(t0), dit_ms, out.encode_ms, out.pack_ms, out.restore_ms, out.sample_ms,
-                      out.decode_ms, since_ms(io0), out.is_cache_hit != 0, out.frame_count, out.width, out.height,
-                      out.audio_samples, out.audio_rate};
+                      out.decode_ms, streamed_output ? 0.0 : since_ms(io0), out.is_cache_hit != 0, out.frame_count,
+                      out.width, out.height, out.audio_samples, out.audio_rate};
 }
 
 }

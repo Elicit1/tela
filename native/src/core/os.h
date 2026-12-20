@@ -104,17 +104,27 @@ class AsyncPrefaulter {
 
 class Process {
  public:
-  Process(const std::vector<std::string>& args, bool pipe_stdin, bool pipe_stdout, bool merge_stderr = false);
-  ~Process();
+  static constexpr std::size_t k_max_stderr_bytes = std::size_t(64) << 10;
+
+  Process() noexcept;
+  Process(const std::vector<std::string>& args, bool pipe_stdin, bool pipe_stdout, bool merge_stderr = false,
+          bool capture_stderr = false);
+  ~Process() noexcept;
   Process(const Process&) = delete;
   Process& operator=(const Process&) = delete;
+  Process(Process&& other) noexcept;
+  Process& operator=(Process&& other) noexcept;
 
-  void write_all(const void* data, std::size_t bytes) const;
+  void write_all(const void* data, std::size_t bytes, const std::atomic<bool>* cancel = nullptr) const;
+  bool read_exact(void* dst, std::size_t bytes, const std::atomic<bool>* cancel = nullptr) const;
   void close_stdin() noexcept;
   std::vector<std::uint8_t> read_all(int timeout_ms = 0) const;
   int finish(int timeout_ms = 0, const std::atomic<bool>* cancel = nullptr);
+  void terminate() noexcept;
+  std::string stderr_tail() const;
 
  private:
+  struct StderrState;
   std::string name_;
 #ifdef _WIN32
   void* process_ = nullptr;
@@ -125,6 +135,7 @@ class Process {
   int in_ = -1;
   int out_ = -1;
 #endif
+  std::shared_ptr<StderrState> err_;
 };
 
 void* alloc_host(std::size_t bytes);
@@ -173,6 +184,13 @@ constexpr std::size_t host_reserve_bytes(std::size_t total_bytes) noexcept {
   return std::min(total_bytes / 4, std::clamp(total_bytes / 8, std::size_t(512) << 20, std::size_t(4) << 30));
 }
 
+constexpr std::size_t host_alloc_headroom_bytes(const HostMemInfo& mem) noexcept {
+  if (mem.total_bytes == 0) return std::numeric_limits<std::size_t>::max();
+  const std::size_t avail = mem.effective_available_bytes();
+  const std::size_t reserve = host_reserve_bytes(mem.total_bytes);
+  return avail > reserve ? (avail - reserve) : 0;
+}
+
 constexpr std::size_t host_pin_limit_for_total(std::size_t total_bytes, bool is_windows = k_is_windows) noexcept {
   if (total_bytes == 0) return std::numeric_limits<std::size_t>::max();
   const std::size_t reserve = host_reserve_bytes(total_bytes);
@@ -204,8 +222,9 @@ constexpr std::size_t host_pin_free_bytes(const HostMemInfo& mem, std::size_t al
 inline HostTier plan_host_tier(std::size_t extra_ram_bytes, std::size_t extra_pin_bytes,
                                const HostBudget& b) noexcept {
   if (b.total_bytes == 0) return b.allow_pin ? HostTier::host_pinned : HostTier::host_pageable;
-  const std::size_t reserve = host_reserve_bytes(b.total_bytes);
-  if (b.avail_bytes <= reserve || extra_ram_bytes > b.avail_bytes - reserve) return HostTier::disk;
+  const HostMemInfo mem{b.total_bytes, b.avail_bytes, b.avail_bytes, 0};
+  const std::size_t headroom = host_alloc_headroom_bytes(mem);
+  if (headroom == 0 || extra_ram_bytes > headroom) return HostTier::disk;
   if (b.allow_pin && extra_pin_bytes <= b.pin_free_bytes) return HostTier::host_pinned;
   return HostTier::host_pageable;
 }
@@ -231,6 +250,8 @@ std::size_t host_ram_env_bytes() noexcept;
 std::size_t host_ram_budget_bytes() noexcept;
 void set_host_ram_budget_bytes(std::size_t bytes) noexcept;
 void clear_host_ram_budget_bytes() noexcept;
+std::size_t checked_rgb_bytes(int frames, int height, int width);
+void require_host_ram(std::size_t need_bytes, std::string_view label, const HostMemInfo* mem_override = nullptr);
 bool prefers_nvme_spill(std::size_t need_bytes) noexcept;
 bool prefers_parallel_direct() noexcept;
 

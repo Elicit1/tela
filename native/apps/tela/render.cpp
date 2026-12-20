@@ -10,11 +10,13 @@
 #include "shots.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <memory>
 #include <optional>
@@ -429,9 +431,15 @@ struct Engine {
     for (const std::string& o : options) pairs.push_back(o.c_str());
     if (tela_set(handle, pairs.data(), int(pairs.size()))) throw std::runtime_error(tela_error(handle));
   }
-  tela_outputs render(const tela_inputs& inputs) const {
+  tela_outputs render(const tela_inputs& inputs, const engine::RenderIO& io = {}, bool* streamed_out = nullptr) const {
     tela_outputs outputs{};
+    if (io.source || io.sink) {
+      const bool streamed = engine::render_stream(handle, inputs, io, outputs);
+      if (streamed_out) *streamed_out = streamed;
+      return outputs;
+    }
     if (tela_render(handle, &inputs, &outputs)) throw std::runtime_error(tela_error(handle));
+    if (streamed_out) *streamed_out = false;
     return outputs;
   }
 };
@@ -476,7 +484,8 @@ struct RelayDetach {
 tela_outputs render_with_hud(const Engine& engine, const tela_inputs& inputs, const std::string& name, float preview_scale,
                            HudDetachGuard& open_guard, bool& had_preview,
                            const output_name::Spec* out_spec = nullptr,
-                           const output_name::Fields* preview_fields = nullptr) {
+                           const output_name::Fields* preview_fields = nullptr,
+                           const engine::RenderIO& io = {}, bool* streamed_out = nullptr) {
   if (open_guard.hud) {
     had_preview = true;
     open_guard.hud->set_engine(engine.handle);
@@ -484,7 +493,7 @@ tela_outputs render_with_hud(const Engine& engine, const tela_inputs& inputs, co
     HudRelay relay{open_guard.hud.get(), out_spec, preview_fields ? *preview_fields : output_name::Fields{}};
     if (out_spec && preview_fields) tela_set_progress(engine.handle, HudRelay::callback, &relay);
     const RelayDetach detach_relay{out_spec && preview_fields ? engine.handle : nullptr};
-    const tela_outputs out = engine.render(inputs);
+    const tela_outputs out = engine.render(inputs, io, streamed_out);
     open_guard.finish();
     return out;
   }
@@ -499,7 +508,7 @@ tela_outputs render_with_hud(const Engine& engine, const tela_inputs& inputs, co
   }
   HudDetachGuard clip_guard{engine.handle, clip_hud};
   had_preview = clip_hud != nullptr;
-  return engine.render(inputs);
+  return engine.render(inputs, io, streamed_out);
 }
 
 std::string asset_stem(std::string_view spec) {
@@ -618,11 +627,34 @@ void run_clips(const RenderCli& cli) {
     return f;
   };
 
+  struct CliRamBudgetGuard {
+    bool active = false;
+    explicit CliRamBudgetGuard(const engine::Options& parsed) noexcept {
+      if (!parsed.has_explicit_ram_budget) return;
+      os::set_host_ram_budget_bytes(parsed.ram_budget_bytes);
+      active = true;
+    }
+    ~CliRamBudgetGuard() noexcept {
+      if (active) os::clear_host_ram_budget_bytes();
+    }
+    CliRamBudgetGuard(const CliRamBudgetGuard&) = delete;
+    CliRamBudgetGuard& operator=(const CliRamBudgetGuard&) = delete;
+  } cli_ram_guard(pre_target.parsed);
+
+  const bool has_single_video_guide =
+      is_batch || (cli.refs.guides.size() == 1 && cli.refs.sheets.empty() && cli.refs.audios.empty());
+  const bool pre_stream_source =
+      pre_probed && pre_probed->spec.supports_streaming_source && !is_image_out && !is_latent_out &&
+      has_single_video_guide;
+
   RefBundle init_refs = cli.refs;
   if (is_batch) init_refs.guides = {{cli.batch_guides[0], 0.0, 0}};
-  std::future<LoadedRefs> init_fut = std::async(std::launch::async, [init_refs, max_clip_frames, clip_target_fps] {
-    return load_refs(init_refs, max_clip_frames, clip_target_fps);
-  });
+  RefBundle eager_init_refs = init_refs;
+  if (pre_stream_source) eager_init_refs.guides.clear();
+  std::future<LoadedRefs> init_fut =
+      std::async(std::launch::async, [eager_init_refs, max_clip_frames, clip_target_fps] {
+        return load_refs(eager_init_refs, max_clip_frames, clip_target_fps);
+      });
 
   std::vector<std::string> engine_options = cli.spec.options;
   if (init_refs.has_prompt_refs()) engine_options.push_back("prompt-refs=" + prompt_refs_value(init_refs));
@@ -639,6 +671,15 @@ void run_clips(const RenderCli& cli) {
   const Engine engine(engine_options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
   HudDetachGuard detach{engine.handle, open_hud};
   const engine::RenderMeta meta = engine::render_meta(engine.handle);
+  const engine::ModelSpec live_spec = engine::active_model_spec(engine.handle);
+  const std::optional<engine::ModelSpec> live_up_spec = engine::active_upscaler_spec(engine.handle);
+  const fs::path remux_src = dub_source_video(cli.spec.options);
+  const bool can_stream_source =
+      live_spec.supports_streaming_source && !is_image_out && !is_latent_out && has_single_video_guide;
+  const bool can_stream_sink =
+      (live_up_spec ? live_up_spec->supports_streaming_sink : live_spec.supports_streaming_sink) &&
+      !is_image_out && !is_latent_out && remux_src.empty();
+
   tela_output_spec init_spec{};
   tela_get_output_spec(engine.handle, &init_spec);
   const double model_fps = init_spec.fps > 0.f ? double(init_spec.fps) : 24.0;
@@ -657,37 +698,113 @@ void run_clips(const RenderCli& cli) {
     for (std::size_t i = 0; i < run_count; ++i) {
       const auto start = std::chrono::steady_clock::now();
       std::vector<engine::Clip> run_clips_vec;
-      if (i == 0) run_clips_vec = std::move(init.clips);
-      else run_clips_vec.push_back(next_clip_fut.get());
-      if (is_batch && i + 1 < cli.batch_guides.size()) {
-        const fs::path next_guide = cli.batch_guides[i + 1];
-        next_clip_fut = std::async(std::launch::async, [next_guide, max_clip_frames, clip_target_fps] {
-          return engine::read_clip(next_guide, max_clip_frames, clip_target_fps);
-        });
+      std::unique_ptr<engine::VideoReader> stream_reader;
+      fs::path stream_guide_path;
+      const std::atomic<bool>* cancel = engine::cancel_flag(engine.handle);
+      if (can_stream_source) {
+        stream_guide_path = is_batch ? cli.batch_guides[i] : cli.refs.guides[0].path;
+        stream_reader = std::make_unique<engine::VideoReader>(stream_guide_path, cancel);
+      } else {
+        if (i == 0) {
+          if (pre_stream_source && !init_refs.guides.empty()) {
+            run_clips_vec.push_back(engine::read_clip(init_refs.guides[0].path, max_clip_frames, clip_target_fps));
+          } else {
+            run_clips_vec = std::move(init.clips);
+          }
+        } else {
+          run_clips_vec.push_back(next_clip_fut.get());
+        }
+        if (is_batch && i + 1 < cli.batch_guides.size()) {
+          const fs::path next_guide = cli.batch_guides[i + 1];
+          next_clip_fut = std::async(std::launch::async, [next_guide, max_clip_frames, clip_target_fps] {
+            return engine::read_clip(next_guide, max_clip_frames, clip_target_fps);
+          });
+        }
       }
       const std::vector<tela_video> guide_views =
           is_batch ? make_guide_views(run_clips_vec, {}) : make_guide_views(run_clips_vec, cli.refs.guides);
-      const output_name::Fields pre_fields = make_fields(i, meta, cli.spec.width, cli.spec.height, eff_frames);
+      const output_name::Fields pre_fields = make_fields(
+          i, meta, cli.spec.width > 0 ? cli.spec.width : (stream_reader ? stream_reader->width() : 0),
+          cli.spec.height > 0 ? cli.spec.height : (stream_reader ? stream_reader->height() : 0),
+          eff_frames > 0 ? eff_frames : (stream_reader ? stream_reader->frame_count() : 0));
       const std::string hud_name = output_name::preview(out_spec, pre_fields).filename().string();
       const tela_inputs inputs = build_inputs(guide_views, init.sheet_views, init.audio_views, cli.spec.prompt,
                                             cli.spec.width, cli.spec.height, eff_frames, cli.spec.seed,
                                             cli.spec.prompt_neg, cli.spec.cfg);
+
+      struct DeferredCliVideoSink final : public engine::FrameSink {
+        std::function<output_name::ReservedPath(int, int, int)> reserve_fn;
+        std::function<std::string(int, int, int)> metadata_fn;
+        engine::VideoWriterOptions base_opts;
+        std::shared_ptr<output_name::ReservedPath> reserved;
+        std::optional<engine::VideoWriter> writer;
+        void open(int w, int h, int expected_frames, double fps, const engine::VideoAudioSource& audio,
+                  int fps_num, int fps_den) override {
+          reserved = std::make_shared<output_name::ReservedPath>(reserve_fn(w, h, expected_frames));
+          engine::VideoWriterOptions wopts = base_opts;
+          if (metadata_fn) wopts.metadata_comment = metadata_fn(w, h, expected_frames);
+          writer.emplace(reserved->path(), std::move(wopts));
+          writer->open(w, h, expected_frames, fps, audio, fps_num, fps_den);
+        }
+        void write_frame(const std::uint8_t* rgb) override { writer->write_frame(rgb); }
+        void finish() override {
+          if (writer) writer->finish();
+        }
+      };
+
+      std::unique_ptr<DeferredCliVideoSink> stream_sink;
+      if (can_stream_sink) {
+        flush_write();
+        stream_sink = std::make_unique<DeferredCliVideoSink>();
+        stream_sink->reserve_fn = [&](int w, int h, int f) {
+          return output_name::reserve(out_spec, make_fields(i, meta, w, h, f));
+        };
+        if (cli.metadata == MetadataMode::embed) {
+          const fs::path* guide_ptr = is_batch ? &cli.batch_guides[i] : nullptr;
+          stream_sink->metadata_fn = [&, guide_ptr](int w, int h, int f) {
+            return spec_to_json(make_resolved_spec(cli.spec, meta, engine.handle, w, h, f, guide_ptr)).dump();
+          };
+        }
+        stream_sink->base_opts.encode = cli.spec.video_encode;
+        stream_sink->base_opts.cancel = cancel;
+        if (stream_reader && stream_reader->probe().has_audio) {
+          stream_sink->base_opts.default_audio = {engine::AudioSourceKind::copy_from_file, stream_guide_path,
+                                                  stream_reader->probe().audio_codec, {}};
+        }
+      }
+
+      const engine::RenderIO io{stream_reader.get(), stream_sink.get()};
       bool had_preview = false;
-      const tela_outputs out = render_with_hud(engine, inputs, hud_name, cli.preview_scale, detach, had_preview, &out_spec, &pre_fields);
+      bool streamed_output = false;
+      const tela_outputs out = render_with_hud(engine, inputs, hud_name, cli.preview_scale, detach, had_preview,
+                                               &out_spec, &pre_fields, io, &streamed_output);
+      if (stream_reader) stream_reader->close();
+      if (stream_sink && streamed_output) stream_sink->finish();
+
       tela_output_spec out_meta{};
       tela_get_output_spec(engine.handle, &out_meta);
       const double fps = out_meta.fps > 0.f ? double(out_meta.fps) : 24.0;
       flush_write();
-      const output_name::Fields post_fields =
-          is_latent_out ? pre_fields : make_fields(i, meta, out.width, out.height, out.frame_count);
-      auto reserved = std::make_shared<output_name::ReservedPath>(output_name::reserve(out_spec, post_fields));
+
+      std::shared_ptr<output_name::ReservedPath> reserved;
+      if (streamed_output && stream_sink && stream_sink->reserved) {
+        reserved = std::move(stream_sink->reserved);
+      } else {
+        stream_sink.reset();
+        const output_name::Fields post_fields =
+            is_latent_out ? pre_fields : make_fields(i, meta, out.width, out.height, out.frame_count);
+        reserved = std::make_shared<output_name::ReservedPath>(output_name::reserve(out_spec, post_fields));
+      }
       const fs::path dst = reserved->path();
       const RenderSpec resolved = make_resolved_spec(
           cli.spec, meta, engine.handle, is_latent_out ? cli.spec.width : out.width,
           is_latent_out ? cli.spec.height : out.height, is_latent_out ? eff_frames : out.frame_count,
           is_batch ? &cli.batch_guides[i] : nullptr);
       const std::string embed_json = cli.metadata == MetadataMode::embed ? spec_to_json(resolved).dump() : std::string{};
-      if (is_latent_out) {
+      if (streamed_output) {
+        reserved->commit();
+        if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
+      } else if (is_latent_out) {
         write_latent_output(engine.handle, out, out_meta, dst, embed_json);
         reserved->commit();
         if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
@@ -705,7 +822,6 @@ void run_clips(const RenderCli& cli) {
         if (!out.frames && !(out.audio && out.audio_samples > 0) && out.latent)
           throw std::runtime_error(
               "render produced latents without decoded frames; pass -o <path.safetensors> or remove --decode=off");
-        const fs::path remux_src = dub_source_video(cli.spec.options);
         if (i + 1 < run_count) {
           auto owned = std::make_shared<OwnedOutput>(copy_output(out));
           const engine::VideoEncodeOptions encode = cli.spec.video_encode;
@@ -788,19 +904,39 @@ void run_shots(const RenderCli& cli) {
             build_inputs(media.guide_views, media.sheet_views, media.audio_views, ctx.spec.prompt, ctx.spec.width,
                          ctx.spec.height, ctx.spec.frames, ctx.spec.seed, ctx.spec.prompt_neg, ctx.spec.cfg);
         bool had_preview = false;
+        bool streamed_output = false;
+        const engine::ModelSpec shot_spec = engine::active_model_spec(engine.handle);
+        const std::optional<engine::ModelSpec> shot_up_spec = engine::active_upscaler_spec(engine.handle);
+        const bool can_stream_shot_sink =
+            (shot_up_spec ? shot_up_spec->supports_streaming_sink : shot_spec.supports_streaming_sink);
+        std::unique_ptr<engine::VideoWriter> shot_writer;
+        if (can_stream_shot_sink) {
+          engine::VideoWriterOptions wopts;
+          wopts.encode = cli.spec.video_encode;
+          wopts.cancel = engine::cancel_flag(engine.handle);
+          wopts.save_last_frame_png = ctx.last_frame_png;
+          shot_writer = std::make_unique<engine::VideoWriter>(ctx.shot_mp4, std::move(wopts));
+        }
         const std::string label = "shot_" + std::to_string(ctx.index + 1) + "_" + std::to_string(ctx.total);
-        const tela_outputs out = render_with_hud(engine, inputs, label, cli.preview_scale, detach, had_preview);
+        const tela_outputs out = render_with_hud(engine, inputs, label, cli.preview_scale, detach, had_preview,
+                                                 nullptr, nullptr, {nullptr, shot_writer.get()}, &streamed_output);
+        if (shot_writer && streamed_output) shot_writer->finish();
         tela_output_spec out_spec_v{};
         tela_get_output_spec(engine.handle, &out_spec_v);
-        engine::write_clip(out, ctx.shot_mp4, cli.spec.video_encode,
-                           out_spec_v.fps > 0.f ? double(out_spec_v.fps) : shot_fps);
         bool wrote_last = false;
-        if (!ctx.last_frame_png.empty() && out.frames && out.frame_count > 0) {
-          tela_outputs last_view = out;
-          last_view.frames = out.frames + std::size_t(out.frame_count - 1) * out.width * out.height * 3;
-          last_view.frame_count = 1;
-          engine::write_image(last_view, ctx.last_frame_png);
-          wrote_last = true;
+        if (streamed_output) {
+          std::error_code lf_ec;
+          wrote_last = !ctx.last_frame_png.empty() && fs::exists(ctx.last_frame_png, lf_ec) && !lf_ec;
+        } else {
+          engine::write_clip(out, ctx.shot_mp4, cli.spec.video_encode,
+                             out_spec_v.fps > 0.f ? double(out_spec_v.fps) : shot_fps);
+          if (!ctx.last_frame_png.empty() && out.frames && out.frame_count > 0) {
+            tela_outputs last_view = out;
+            last_view.frames = out.frames + std::size_t(out.frame_count - 1) * out.width * out.height * 3;
+            last_view.frame_count = 1;
+            engine::write_image(last_view, ctx.last_frame_png);
+            wrote_last = true;
+          }
         }
         log("shot", std::string("i=") + std::to_string(ctx.index + 1) + "/" + std::to_string(ctx.total) +
                         " frames=" + std::to_string(out.frame_count) + " encode_ms=" + std::to_string(out.encode_ms) +

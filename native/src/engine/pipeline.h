@@ -29,6 +29,13 @@
 namespace tela::engine {
 
 struct Options;
+struct FrameSource;
+struct FrameSink;
+
+struct RenderIO {
+  FrameSource* source = nullptr;
+  FrameSink* sink = nullptr;
+};
 
 enum class OptionKind : std::uint8_t { flag, integer, number, text, model_asset, media_input, host_path };
 enum class HttpPolicy : std::uint8_t { deny, allow, bare_model_id, upload_only };
@@ -73,6 +80,8 @@ struct ModelSpec {
   bool supports_dials = false;
   bool supports_prompt_refs = false;
   bool supports_spectral_trace = false;
+  bool supports_streaming_source = false;
+  bool supports_streaming_sink = false;
   std::size_t min_vram_bytes = 0;
 };
 
@@ -113,6 +122,7 @@ struct RenderResult {
   double restore_ms = 0.0;
   std::vector<double> step_ms;
   std::size_t peak_bytes = 0;
+  bool streamed_output = false;
 };
 
 struct PreviewFramesView {
@@ -198,6 +208,17 @@ struct Pipeline {
   virtual void configure(const Options& opts, const gpu::Profile& profile, cudaStream_t stream,
                          tela_progress_fn fn, void* ctx) = 0;
   virtual RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) = 0;
+  RenderResult render(const tela_inputs& in, const RenderIO& io, cudaStream_t stream, tela_progress_fn fn, void* ctx) {
+    return render_stream(in, io, stream, fn, ctx);
+  }
+  virtual RenderResult render_stream(const tela_inputs& in, const RenderIO& io, cudaStream_t stream,
+                                     tela_progress_fn fn, void* ctx) {
+    if (io.source || io.sink) {
+      throw std::runtime_error(std::string(spec().family ? spec().family : "pipeline") +
+                               ": streaming FrameSource/FrameSink is not supported");
+    }
+    return render(in, stream, fn, ctx);
+  }
   virtual void free_vram(cudaStream_t stream) = 0;
   virtual void release_vram(cudaStream_t stream) noexcept = 0;
   virtual void set_cancel_flag(const std::atomic<bool>* flag) noexcept { (void)flag; }

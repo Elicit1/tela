@@ -545,6 +545,9 @@ int main() {
                 "  done\n"
                 "fi\n"
                 "cat > /dev/null\n"
+                "last=\"\"\n"
+                "for a in \"$@\"; do last=\"$a\"; done\n"
+                "if [ -n \"$last\" ] && [ \"$last\" != \"-\" ]; then : > \"$last\"; fi\n"
                 "exit 0\n");
         std::error_code ec;
         fs::permissions(mock_ff,

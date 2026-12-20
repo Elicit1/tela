@@ -7,6 +7,7 @@
 #include "core/ring.h"
 #include "core/safetensors.h"
 #include "core/spill_file.h"
+#include "engine/media.h"
 #include "engine/pipeline.h"
 #include "tela/engine.h"
 #include "preview.h"
@@ -1319,6 +1320,90 @@ void test_serve_live_preview_tsan_stress() {
   server.stop();
 }
 
+void test_streaming_video_io_and_ram_budget_stress() {
+  struct ResetGuard {
+    ~ResetGuard() noexcept { os::clear_host_ram_budget_bytes(); }
+  } budget_guard;
+
+  TempDir tmp("tela_tsan_stream_io");
+  const bool has_ffmpeg =
+      engine::find_media_tool("ffmpeg").has_value() && engine::find_media_tool("ffprobe").has_value();
+  constexpr int w = 64, h = 48, frames = 16;
+  const fs::path src_mp4 = tmp.dir / "src.mp4";
+  if (has_ffmpeg) {
+    std::vector<std::uint8_t> rgb(os::checked_rgb_bytes(frames, h, w));
+    for (std::size_t i = 0; i < rgb.size(); ++i) rgb[i] = static_cast<std::uint8_t>((i * 29 + 7) & 0xFF);
+    tela_outputs out{};
+    out.frames = rgb.data();
+    out.frame_count = frames;
+    out.width = w;
+    out.height = h;
+    engine::write_clip(out, src_mp4, {16, "yuv420p", "libx264", "ultrafast"}, 24.0);
+  }
+
+  constexpr int k_threads = 8;
+  std::barrier sync_start(k_threads);
+  std::atomic<bool> ok{true};
+  std::vector<std::thread> threads;
+  threads.reserve(k_threads);
+  for (int t = 0; t < k_threads; ++t) {
+    threads.emplace_back([&, t] {
+      sync_start.arrive_and_wait();
+      if (t < 2) {
+        for (int i = 0; i < 40; ++i) {
+          if ((i % 3) == 0) os::set_host_ram_budget_bytes(std::size_t(4) << 30);
+          else if ((i % 3) == 1) os::set_host_ram_budget_bytes(std::size_t(16) << 30);
+          else os::clear_host_ram_budget_bytes();
+          const os::HostMemInfo mi = os::host_mem_info();
+          (void)os::host_alloc_headroom_bytes(mi);
+        }
+      } else if (has_ffmpeg && t < 6) {
+        const fs::path out_mp4 = tmp.dir / ("out_" + std::to_string(t) + ".mp4");
+        engine::VideoReader reader(src_mp4);
+        engine::VideoWriter writer(out_mp4, {{16, "yuv420p", "libx264", "ultrafast"}});
+        writer.open(w, h, frames, reader.fps(), {}, reader.fps_num(), reader.fps_den());
+        std::vector<std::uint8_t> frame(os::checked_rgb_bytes(1, h, w));
+        int count = 0;
+        while (reader.read_frame(frame.data())) {
+          writer.write_frame(frame.data());
+          ++count;
+        }
+        reader.close();
+        writer.finish();
+        if (count != frames || !fs::exists(out_mp4) || fs::file_size(out_mp4) == 0) {
+          ok.store(false, std::memory_order_relaxed);
+        }
+      } else if (has_ffmpeg) {
+        std::atomic<bool> cancel{false};
+        const fs::path cancel_mp4 = tmp.dir / ("cancel_" + std::to_string(t) + ".mp4");
+        engine::VideoReader reader(src_mp4, &cancel);
+        engine::VideoWriterOptions wopts;
+        wopts.encode = {16, "yuv420p", "libx264", "ultrafast"};
+        wopts.cancel = &cancel;
+        engine::VideoWriter writer(cancel_mp4, std::move(wopts));
+        writer.open(w, h, frames, reader.fps(), {}, reader.fps_num(), reader.fps_den());
+        std::vector<std::uint8_t> frame(os::checked_rgb_bytes(1, h, w));
+        int count = 0;
+        bool canceled = false;
+        try {
+          while (reader.read_frame(frame.data())) {
+            writer.write_frame(frame.data());
+            if (++count == 3) cancel.store(true, std::memory_order_release);
+          }
+        } catch (const std::exception&) {
+          canceled = true;
+        }
+        reader.close();
+        writer.abort();
+        if (!canceled || fs::exists(cancel_mp4)) ok.store(false, std::memory_order_relaxed);
+      }
+    });
+  }
+  for (auto& th : threads) th.join();
+  require(ok.load(std::memory_order_relaxed),
+          "8-thread concurrent VideoReader/VideoWriter + cancel + ram-budget stress passed");
+}
+
 }
 
 int main() {
@@ -1339,5 +1424,6 @@ int main() {
     test_concurrent_unlink_with_active_readers();
     test_layer_table_and_safetensors_concurrent_stress();
     test_ring_feeder_stress();
+    test_streaming_video_io_and_ram_budget_stress();
   });
 }

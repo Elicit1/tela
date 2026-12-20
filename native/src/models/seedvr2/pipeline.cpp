@@ -28,6 +28,7 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -227,6 +228,13 @@ class SeedVr2Pipeline final : public engine::Pipeline {
 
     const int out_h = (t_in > 1) ? (target_h & ~1) : target_h;
     const int out_w = (t_in > 1) ? (target_w & ~1) : target_w;
+    const std::size_t resized_bytes = os::checked_rgb_bytes(t_in, target_h, target_w);
+    const std::size_t out_bytes = os::checked_rgb_bytes(t_in, out_h, out_w);
+    constexpr std::size_t k_max_sz = std::numeric_limits<std::size_t>::max();
+    const std::size_t dec_f32_bytes =
+        (resized_bytes > k_max_sz / sizeof(float)) ? k_max_sz : (resized_bytes * sizeof(float));
+    os::require_host_ram(vram::sat_add(vram::sat_add(resized_bytes, dec_f32_bytes), out_bytes),
+                         "seedvr2 materialized clip");
     engine::ProgressMeta pm{
         .gpu_name = gpu_name_.empty() ? nullptr : gpu_name_.c_str(),
         .quant = (target_format_ == linear::Format::int8) ? "INT8" : "BF16",
@@ -428,6 +436,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     pm.stage_ms = 0.0;
     emit_progress(fn, ctx, TELA_STAGE_DECODE_START, opts_.steps, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
 
+    os::require_host_ram(vram::sat_add(dec_f32_bytes, out_bytes), "seedvr2 decoded f32 + output frames");
     vae_.load_decoder(vae_st, stream);
     bool dec_tiled = false;
     std::vector<float> dec_f32 =
@@ -438,7 +447,8 @@ class SeedVr2Pipeline final : public engine::Pipeline {
 
     const std::size_t target_frame_elems = std::size_t(target_h) * target_w * 3;
     const std::size_t out_frame_bytes = std::size_t(out_h) * out_w * 3;
-    res.frames.resize(std::size_t(t_in) * out_frame_bytes);
+    os::require_host_ram(out_bytes, "seedvr2 output frames");
+    res.frames.resize(out_bytes);
 
     const std::size_t cf_ws = color_fix::workspace_bytes(target_h, target_w, opts_.color_fix);
     Bump cf_m{};

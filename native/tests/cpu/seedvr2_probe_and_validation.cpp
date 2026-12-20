@@ -128,7 +128,8 @@ void test_probe_variants() {
             "3B INT8 ArchConfig fields");
     const auto ms = probe_model_spec(st);
     require(ms && ms->is_upscaler && ms->supports_image && ms->supports_video && !ms->requires_prompt &&
-                !ms->supports_audio && ms->spatial_multiple == 16 && ms->latent_channels == 16,
+                !ms->supports_audio && !ms->supports_streaming_source && !ms->supports_streaming_sink &&
+                ms->spatial_multiple == 16 && ms->latent_channels == 16,
             "3B ModelSpec fields");
   }
 

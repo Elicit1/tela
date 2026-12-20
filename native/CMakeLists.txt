@@ -298,6 +298,8 @@ add_library(tela_engine_util STATIC
   src/engine/options.cpp
   src/engine/banner.cpp
   src/engine/media.cpp
+  src/engine/media/png.cpp
+  src/engine/media/stream.cpp
   src/engine/inpaint.cpp
 )
 target_link_libraries(tela_engine_util PUBLIC tela_common)
@@ -712,6 +714,8 @@ if(TELA_TESTS)
   tela_add_test(cpu engine_inpaint tests/cpu/engine_inpaint.cpp tela_engine)
   tela_add_test(cpu engine_interactions tests/cpu/engine_interactions.cpp tela_cli_support)
   tela_add_test(cpu engine_media tests/cpu/engine_media.cpp tela_engine_util)
+  tela_add_test(cpu host_ram_guard tests/cpu/host_ram_guard.cpp tela_engine_util)
+  tela_add_test(cpu streaming_video_io tests/cpu/streaming_video_io.cpp tela_cli_support)
   tela_add_test(cpu engine_modalities_samplers tests/cpu/engine_modalities_samplers.cpp tela_engine)
   tela_add_test(cpu sampler_oracle tests/cpu/sampler_oracle.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu engine_options tests/cpu/engine_options.cpp tela_cli_support)
@@ -834,12 +838,14 @@ if(TELA_TESTS)
     engine_serve
     fastpath_contracts
     health_residency
+    host_ram_guard
     lora_universal
     model_blob_store
     model_nvfp4_cache
     regressions_v0518
     serve_auth
     stack_headroom
+    streaming_video_io
     tokenizer_gemma
     upscaler_cli_and_policy
     h3_preview_tae
@@ -854,6 +860,8 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_attn_window2d tests/l0/kernels_attn_window2d.cpp tela_kernels)
   tela_add_test(l0 relayvsr_ops tests/l0/relayvsr_ops.cpp tela_relayvsr)
   tela_add_test(l0 relayvsr_dit_and_flash_vae tests/l0/relayvsr_dit_and_flash_vae.cpp tela_relayvsr)
+  tela_add_test(l0 relayvsr_streaming_parity tests/l0/relayvsr_streaming_parity.cpp tela_relayvsr)
+  add_dependencies(test_relayvsr_streaming_parity tela-cli)
   tela_add_test(l0 ideogram4_attn_d256 tests/l0/ideogram4_attn_d256.cpp tela_ideogram4)
   tela_add_test(l0 ideogram4_ops_and_vae tests/l0/ideogram4_ops_and_vae.cpp tela_ideogram4)
   tela_add_test(l0 ideogram4_dit_and_graph tests/l0/ideogram4_dit_and_graph.cpp tela_ideogram4)
