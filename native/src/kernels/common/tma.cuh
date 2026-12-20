@@ -6,8 +6,18 @@
 #include <cuda.h>
 
 #include <cstdint>
+#include <cstring>
 
 namespace tela::kernels::tma {
+
+// CUDA 13.4 adds alignas(128) to CUtensorMap, which MSVC x64 rejects on by-value
+// __global__ parameters (C2719). Passing the 128-byte payload as leading __grid_constant__
+// parameters preserves 128-byte CBANK alignment and identical sm_120f SASS.
+struct Desc {
+  std::uint64_t opaque[CU_TENSOR_MAP_NUM_QWORDS];
+};
+static_assert(sizeof(Desc) == sizeof(CUtensorMap));
+static_assert(alignof(Desc) == alignof(std::uint64_t));
 
 using TensorMapEncodeTiledFn = CUresult(CUDAAPI*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*,
                                                   const cuuint64_t*, const cuuint64_t*, const cuuint32_t*,
@@ -23,7 +33,7 @@ inline TensorMapEncodeTiledFn encode_tiled_fn() noexcept {
   return fn;
 }
 
-inline bool make_desc_2d(CUtensorMap& desc, const void* ptr, std::uint64_t rows, int row_bytes, int box_cols,
+inline bool make_desc_2d(Desc& desc, const void* ptr, std::uint64_t rows, int row_bytes, int box_cols,
                          int box_rows, CUtensorMapSwizzle swizzle) noexcept {
   const auto encode = encode_tiled_fn();
   if (!encode || !ptr || rows == 0u || row_bytes < box_cols || (row_bytes & 15) != 0 ||
@@ -34,9 +44,14 @@ inline bool make_desc_2d(CUtensorMap& desc, const void* ptr, std::uint64_t rows,
   const cuuint64_t global_stride[1] = {static_cast<cuuint64_t>(row_bytes)};
   const cuuint32_t box_dim[2] = {static_cast<cuuint32_t>(box_cols), static_cast<cuuint32_t>(box_rows)};
   const cuuint32_t elem_stride[2] = {1u, 1u};
-  return encode(&desc, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2u, const_cast<void*>(ptr), global_dim, global_stride, box_dim,
-                elem_stride, CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+  alignas(128) CUtensorMap raw{};
+  if (encode(&raw, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2u, const_cast<void*>(ptr), global_dim, global_stride, box_dim,
+             elem_stride, CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+             CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
+    return false;
+  }
+  std::memcpy(desc.opaque, &raw, sizeof(desc.opaque));
+  return true;
 }
 
 __device__ __forceinline__ void mbarrier_init(std::uint64_t* mbar, int arrive_count) {
@@ -98,7 +113,7 @@ __device__ __forceinline__ void mbarrier_wait_parity(std::uint64_t* mbar, std::u
 #endif
 }
 
-__device__ __forceinline__ void load_2d(void* smem_dst, const CUtensorMap* desc, std::uint64_t* mbar, int coord0,
+__device__ __forceinline__ void load_2d(void* smem_dst, const Desc* desc, std::uint64_t* mbar, int coord0,
                                         int coord1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
   const std::uint32_t dst = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_dst));
@@ -118,7 +133,7 @@ __device__ __forceinline__ void load_2d(void* smem_dst, const CUtensorMap* desc,
 #endif
 }
 
-__device__ __forceinline__ void load_2d_hint(void* smem_dst, const CUtensorMap* desc, std::uint64_t* mbar, int coord0,
+__device__ __forceinline__ void load_2d_hint(void* smem_dst, const Desc* desc, std::uint64_t* mbar, int coord0,
                                              int coord1, std::uint64_t cache_hint) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
   if constexpr (l2::k_hinted<l2::Evict::last>) {
