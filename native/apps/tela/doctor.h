@@ -161,7 +161,7 @@ inline void scan_models(DoctorReport& r, std::span<const parse::ModelRoot> activ
   auto scan_subdir = [&](const char* sub, std::vector<std::string>& out) {
     std::set<std::string> seen;
     const bool allow_sharded = std::string_view(sub) == "text_encoders";
-    const bool allow_depth2 = std::string_view(sub) == "loras";
+    const bool allow_depth2 = parse::allows_nested_lookup(sub);
     for (const parse::ModelRoot& rt : active_roots) {
       std::error_code ec;
       const fs::path d = rt.dir / sub;
@@ -169,23 +169,29 @@ inline void scan_models(DoctorReport& r, std::span<const parse::ModelRoot> activ
       for (const auto& entry : fs::directory_iterator(d, fs::directory_options::skip_permission_denied, ec)) {
         std::error_code f_ec;
         const fs::path p = entry.path();
-        const std::string fn = p.filename().string();
+        const std::string fn = parse::utf8_from_path(p.filename());
         if (fs::is_regular_file(p, f_ec) && !f_ec) {
           if (ascii_lower(p.extension().string()) == ".safetensors" && seen.insert(fn).second) out.push_back(fn);
           continue;
         }
-        std::error_code d2_ec;
-        if (!fs::is_directory(p, d2_ec) || d2_ec) continue;
         if (allow_sharded) {
-          std::error_code idx_ec;
-          if (fs::is_regular_file(p / "model.safetensors.index.json", idx_ec) && !idx_ec && seen.insert(fn).second)
-            out.push_back(fn);
-        } else if (allow_depth2) {
+          std::error_code d2_ec;
+          if (fs::is_directory(p, d2_ec) && !d2_ec) {
+            std::error_code idx_ec;
+            if (fs::is_regular_file(p / "model.safetensors.index.json", idx_ec) && !idx_ec && seen.insert(fn).second)
+              out.push_back(fn);
+          }
+        }
+      }
+      if (allow_depth2) {
+        for (const fs::path& p : parse::sorted_subdirs(d)) {
+          const std::string fn = parse::utf8_from_path(p.filename());
+          std::error_code d2_ec;
           for (const auto& sub_entry : fs::directory_iterator(p, fs::directory_options::skip_permission_denied, d2_ec)) {
             std::error_code sf_ec;
             const fs::path sp = sub_entry.path();
             if (fs::is_regular_file(sp, sf_ec) && !sf_ec && ascii_lower(sp.extension().string()) == ".safetensors") {
-              const std::string rel = fn + "/" + sp.filename().string();
+              const std::string rel = fn + "/" + parse::utf8_from_path(sp.filename());
               if (seen.insert(rel).second) out.push_back(rel);
             }
           }

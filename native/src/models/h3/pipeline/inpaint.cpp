@@ -275,7 +275,10 @@ void encode_canvas(const model::Options& opts, model::Model& model, engine::Code
 void composite_canvas(const CanvasState& canvas, const engine::MaskSpec& mask, engine::Decoded& decoded) {
   if (!canvas.active || decoded.frames.empty()) return;
   if (canvas.refvsr_framing.active) {
-    crop_refvsr_decoded(canvas.refvsr_framing, canvas.audio, canvas.audio_samples, canvas.audio_rate, decoded);
+    const std::span<const float> orig_audio =
+        canvas.encode_audio_locked ? std::span<const float>(canvas.audio) : std::span<const float>{};
+    crop_refvsr_decoded(canvas.refvsr_framing, orig_audio, canvas.encode_audio_locked ? canvas.audio_samples : 0,
+                        canvas.encode_audio_locked ? canvas.audio_rate : 0, decoded);
     return;
   }
   if (canvas.orig_mask.empty()) return;

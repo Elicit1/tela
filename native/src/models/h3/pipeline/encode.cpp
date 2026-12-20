@@ -647,7 +647,8 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
   engine::inpaint::CanvasMedia cm;
   if (opts.latent_upscaler.active() && opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr &&
       opts.canvas.empty() && !s.eff_pack.is_prompt_guide(0)) {
-    const std::vector<tela_video> in_guides = engine::input_guides(s.eff, s.eff_pack.audio_mode, false);
+    const std::vector<tela_video> in_guides =
+        engine::input_guides(s.eff, s.eff_pack.audio_mode, false, s.eff_pack.audio_window);
     if (in_guides.size() == 1 && in_guides[0].rgb != nullptr && in_guides[0].frames >= 1) {
       const tela_video& g0 = in_guides[0];
       init_refvsr_canvas(g0.rgb, g0.frames, g0.width, g0.height, opts.latent_upscaler, "guide", s.eff, s.canvas);
@@ -680,10 +681,17 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
     if (!s.eff_pack.sheet_megapixels) s.eff_pack.sheet_short_edge = model::k_refvsr_ref_short_edge;
     if (s.canvas.encode_audio_locked) {
       if (model.weights.has_audio && s.eff_pack.audio_mode != engine::AudioMode::none &&
-          engine::input_audios(s.eff).empty()) {
+          !s.eff_pack.has_audio_window() && engine::input_audios(s.eff).empty()) {
         s.eff_pack.audio_mode = engine::AudioMode::locked_latent;
       } else {
         s.canvas.encode_audio_locked = false;
+        if (s.eff_pack.has_audio_window() && engine::input_audios(s.eff).empty() && !s.canvas.audio.empty() &&
+            s.canvas.audio_samples > 0 && s.canvas.audio_rate > 0) {
+          s.eff.audio = s.canvas.audio.data();
+          s.eff.audio_samples = s.canvas.audio_samples;
+          s.eff.audio_rate = s.canvas.audio_rate;
+          s.eff.audio_channels = 2;
+        }
       }
     }
   }
@@ -761,6 +769,7 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
       s.geometry, s.wplan,
       {.has_dwd_adapter = !opts.dwd_adapter.empty() && !s.two_stage.active,
        .cfg_scale = s.eff.cfg_scale,
+       .prompt_neg = s.eff.prompt_neg ? std::string_view(s.eff.prompt_neg) : std::string_view{},
        .keyframe_until = s.eff_pack.keyframe_until,
        .ref_tokens_mode = opts.codec_opsd.mode,
        .has_ref_mask = !opts.codec_opsd.ref_mask.empty(),

@@ -382,6 +382,23 @@ inline bool is_image_checkpoint(const Safetensors& file, const Load& l) {
   return !has_tensor(l, "audio_patch_proj.weight") && detect_pdd_config(file, l).steps > 1;
 }
 
+struct QuantMetadataInput {
+  quant::Format format = quant::Format::w4a4;
+  linear::int4::CalibrateOptions int4_opts{};
+  int group_size = linear::int4::default_group_size;
+  int max_rank = 0;
+  int hadamard = 0;
+  bool use_hess = false;
+  float av_lambda = 0.25f;
+  std::uint64_t keep_int8_mask = 0;
+  std::string_view cal_name = {};
+  bool self_contained = false;
+  std::filesystem::path act_scales_path;
+  std::string_view schema_tag = {};
+};
+
+std::vector<std::pair<std::string, std::string>> build_metadata(const QuantMetadataInput& in);
+
 int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scratch,
                           const std::filesystem::path& checkpoint, bool self_contained, const W4A4LoadOptions& opts,
                           const H3Linears& linears, std::size_t effective_budget_bytes,

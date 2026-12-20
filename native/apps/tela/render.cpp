@@ -664,6 +664,18 @@ void run_clips(const RenderCli& cli) {
     throw std::runtime_error("--first-frame/--last-frame cannot be combined with batch --guides");
 
   check_audio_ref_mode(cli.refs.audios.size(), cli.spec.options);
+  const bool target_is_h3 =
+      !pre_target.standalone_upscaler &&
+      (!pre_probed || (pre_probed->family && std::string_view(pre_probed->family->name) == "h3"));
+  if (target_is_h3) {
+    const float eff_cfg = cli.spec.cfg > 0.0f ? cli.spec.cfg : pre_target.parsed.cfg_scale;
+    const std::string_view eff_prompt_neg = !cli.spec.prompt_neg.empty()
+                                                ? std::string_view(cli.spec.prompt_neg)
+                                                : std::string_view(pre_target.parsed.prompt_neg);
+    if (eff_cfg > 1.0f && parse::trim(eff_prompt_neg).empty())
+      throw engine::ValidationError("cfg: --cfg > 1.0 requires a non-empty --prompt-neg (negative prompt)",
+                                    "prompt-neg");
+  }
 
   const bool is_batch = !cli.batch_guides.empty();
   const std::size_t run_count = is_batch ? cli.batch_guides.size() : 1;
@@ -878,6 +890,11 @@ void run_shots(const RenderCli& cli) {
     if (!dub_source_video(check_opts).empty())
       throw std::runtime_error(tag + "cannot use --dub in --shots");
     preflight_validate_options(check_opts);
+    const float shot_cfg = sh.has_cfg ? sh.spec.cfg : cli.spec.cfg;
+    const std::string& shot_pneg = sh.spec.prompt_neg.empty() ? cli.spec.prompt_neg : sh.spec.prompt_neg;
+    if (shot_cfg > 1.0f && parse::trim(shot_pneg).empty())
+      throw engine::ValidationError(tag + "cfg: --cfg > 1.0 requires a non-empty --prompt-neg (negative prompt)",
+                                    "prompt-neg");
   }
   validate_shot_media_upfront(shots);
 

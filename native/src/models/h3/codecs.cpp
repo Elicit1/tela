@@ -96,7 +96,7 @@ std::vector<tela_picture> checked_sheets(const tela_inputs& in, const Geometry& 
 
 std::vector<tela_video> checked_guides(const tela_inputs& in, const Geometry& g, const char* stage) {
   if (g.guides.empty()) return {};
-  std::vector<tela_video> guides = input_guides(in, g.audio_mode, g.is_guide0_prompt_only());
+  std::vector<tela_video> guides = input_guides(in, g.audio_mode, g.is_guide0_prompt_only(), g.audio_window);
   if (guides.size() != g.guides.size())
     throw std::runtime_error(std::string(stage) + ": guide count does not match geometry");
   return guides;
@@ -104,7 +104,7 @@ std::vector<tela_video> checked_guides(const tela_inputs& in, const Geometry& g,
 
 std::vector<tela_audio_ref> checked_standalone_audios(const tela_inputs& in, const Geometry& g, const char* stage) {
   if (g.standalone_audios.empty()) return {};
-  std::vector<tela_audio_ref> audios = standalone_audios(in, g.audio_mode, g.is_guide0_prompt_only());
+  std::vector<tela_audio_ref> audios = standalone_audios(in, g.audio_mode, g.is_guide0_prompt_only(), g.audio_window);
   if (audios.size() != g.standalone_audios.size())
     throw std::runtime_error(std::string(stage) + ": standalone audio count does not match geometry");
   return audios;
@@ -1472,8 +1472,8 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
     if (out.audio.size() > target_samples * 2) out.audio.resize(target_samples * 2);
     if (is_partial_audio_lock(audio_mode, audio_window))
       splice_audio_window(out.audio, out.audio_rate,
-                          forced_audio_source(in, g.audio_mode, g.is_guide0_prompt_only()), g.forced_audio().cut,
-                          audio_window);
+                          forced_audio_source(in, g.audio_mode, g.is_guide0_prompt_only(), audio_window),
+                          g.forced_audio().cut, audio_window);
     return out;
   }
   const tela_audio_ref src = forced_audio_source(in, g.audio_mode, g.is_guide0_prompt_only());

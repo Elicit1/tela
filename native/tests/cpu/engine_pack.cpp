@@ -1635,6 +1635,18 @@ int main() {
       check::require(with_gc.ref_video_tokens > with_ref.ref_video_tokens &&
                          with_gc.media_tokens > with_ref.media_tokens,
                      "estimate_window_tokens counts --extend ...:soft video and audio rows");
+
+      tela_inputs cfg_blank = eff;
+      cfg_blank.cfg_scale = 2.0f;
+      check::require(check::error_of([&] { (void)engine::pack(e, cfg_blank, auto_audio); }).find("--prompt-neg") !=
+                         std::string::npos,
+                     "pack internal invariant rejects cfg_scale > 1.0 when encoded prompt_neg is empty");
+      cfg_blank.cfg_scale = 1.0f;
+      check::require(!engine::pack(e, cfg_blank, auto_audio).has_cfg(),
+                     "pack allows empty prompt_neg when cfg_scale == 1.0");
+      cfg_blank.cfg_scale = 0.5f;
+      check::require(!engine::pack(e, cfg_blank, auto_audio).has_cfg(),
+                     "pack allows empty prompt_neg when cfg_scale < 1.0");
     }
   });
 }

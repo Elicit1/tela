@@ -169,12 +169,14 @@ void init_refvsr_canvas(const std::uint8_t* rgb, int src_frames, int src_w, int 
 void crop_refvsr_decoded(const RefvsrFraming& f, std::span<const float> orig_audio, int orig_audio_samples,
                          int orig_audio_rate, engine::Decoded& decoded);
 plan::Settings stage2_attention(const model::Options& opts, const plan::Settings& base) noexcept;
+bool carry_standalone_canvas_audio(bool skip_stage1_dit, bool has_canvas_audio, engine::AudioMode audio_mode,
+                                   engine::AudioWindow audio_window = {}) noexcept;
 engine::AudioMode stage2_audio_mode(model::LatentUpscaleMode mode, engine::AudioMode stage1_mode,
-                                    bool has_audio_latent) noexcept;
+                                    bool has_audio_latent, engine::AudioWindow audio_window = {}) noexcept;
 void apply_split_audio_carry(model::LatentUpscaleMode mode, engine::AudioMode audio_mode, int stage1_stop_step,
                              std::vector<float>& stage1_audio_state,
                              std::vector<std::vector<float>>& stage1_step_noise_audio,
-                             model::Request& stage2_req) noexcept;
+                             model::Request& stage2_req, engine::AudioWindow audio_window = {}) noexcept;
 void resolve_latent_upscaler_mode(model::LatentUpscalerSpec& spec, bool has_spatial_residual,
                                   bool emit_log = false);
 void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common);

@@ -60,10 +60,11 @@ bool has_single_guide(const tela_inputs& in) noexcept {
 }
 
 bool attaches_ext_to_single_guide(const tela_inputs& in, std::size_t ext_count, AudioMode audio_mode,
-                                  bool guide0_prompt_only) noexcept {
+                                  bool guide0_prompt_only, AudioWindow audio_window = {}) noexcept {
   if (ext_count != 1 || !has_single_guide(in) || guide0_prompt_only) return false;
   if (in.guide_count == 0) return true;
-  return audio_mode == AudioMode::forced || !in.guides || in.guides[0].audio == nullptr;
+  return audio_mode == AudioMode::forced || is_partial_audio_lock(audio_mode, audio_window) || !in.guides ||
+         in.guides[0].audio == nullptr;
 }
 
 }
@@ -114,13 +115,15 @@ std::vector<tela_audio_ref> input_audios(const tela_inputs& in) {
   return {tela_audio_ref{in.audio, in.audio_samples, in.audio_rate, in.audio_channels}};
 }
 
-std::vector<tela_audio_ref> standalone_audios(const tela_inputs& in, AudioMode audio_mode, bool guide0_prompt_only) {
+std::vector<tela_audio_ref> standalone_audios(const tela_inputs& in, AudioMode audio_mode, bool guide0_prompt_only,
+                                              AudioWindow audio_window) {
   std::vector<tela_audio_ref> ext = input_audios(in);
-  if (attaches_ext_to_single_guide(in, ext.size(), audio_mode, guide0_prompt_only)) return {};
+  if (attaches_ext_to_single_guide(in, ext.size(), audio_mode, guide0_prompt_only, audio_window)) return {};
   return ext;
 }
 
-std::vector<tela_video> input_guides(const tela_inputs& in, AudioMode audio_mode, bool guide0_prompt_only) {
+std::vector<tela_video> input_guides(const tela_inputs& in, AudioMode audio_mode, bool guide0_prompt_only,
+                                     AudioWindow audio_window) {
   if (in.guide_count < 0) throw std::runtime_error("inputs: guide_count must not be negative");
   if (in.guide_count > k_max_guides)
     throw std::runtime_error("inputs: guide_count exceeds maximum of " + std::to_string(k_max_guides));
@@ -128,7 +131,7 @@ std::vector<tela_video> input_guides(const tela_inputs& in, AudioMode audio_mode
   if (in.guide_count > 0) {
     if (!in.guides) throw std::runtime_error("inputs: guides is NULL with positive guide_count");
     std::vector<tela_video> out(in.guides, in.guides + in.guide_count);
-    if (attaches_ext_to_single_guide(in, ext.size(), audio_mode, guide0_prompt_only)) {
+    if (attaches_ext_to_single_guide(in, ext.size(), audio_mode, guide0_prompt_only, audio_window)) {
       out[0].audio = ext[0].pcm;
       out[0].audio_samples = ext[0].samples;
       out[0].audio_rate = ext[0].rate;
@@ -142,9 +145,10 @@ std::vector<tela_video> input_guides(const tela_inputs& in, AudioMode audio_mode
                    leg.pcm, leg.samples, leg.rate, leg.channels, 0}};
 }
 
-tela_audio_ref forced_audio_source(const tela_inputs& in, AudioMode audio_mode, bool guide0_prompt_only) {
-  const std::vector<tela_video> guides = input_guides(in, audio_mode, guide0_prompt_only);
-  const std::vector<tela_audio_ref> sa = standalone_audios(in, audio_mode, guide0_prompt_only);
+tela_audio_ref forced_audio_source(const tela_inputs& in, AudioMode audio_mode, bool guide0_prompt_only,
+                                   AudioWindow audio_window) {
+  const std::vector<tela_video> guides = input_guides(in, audio_mode, guide0_prompt_only, audio_window);
+  const std::vector<tela_audio_ref> sa = standalone_audios(in, audio_mode, guide0_prompt_only, audio_window);
   if (guides.size() == 1 && !guide0_prompt_only && sa.empty())
     return {guides[0].audio, guides[0].audio_samples, guides[0].audio_rate, guides[0].audio_channels};
   if (sa.size() == 1) return sa[0];
@@ -156,8 +160,8 @@ void resolve_render_audio(tela_inputs& eff, PackSettings& pack, bool has_explici
                           bool has_canvas_audio_latent) {
   if (pack.audio_mode == AudioMode::none) return;
   const bool g0_prompt = pack.is_prompt_guide(0);
-  const std::vector<tela_video> raw_guides = input_guides(eff, pack.audio_mode, g0_prompt);
-  const std::vector<tela_audio_ref> raw_sa = standalone_audios(eff, pack.audio_mode, g0_prompt);
+  const std::vector<tela_video> raw_guides = input_guides(eff, pack.audio_mode, g0_prompt, pack.audio_window);
+  const std::vector<tela_audio_ref> raw_sa = standalone_audios(eff, pack.audio_mode, g0_prompt, pack.audio_window);
   const bool has_external_audio = !input_audios(eff).empty();
   bool prompt_only_guides = !raw_guides.empty();
   for (std::size_t i = 0; i < raw_guides.size(); ++i)
@@ -193,7 +197,7 @@ void resolve_render_audio(tela_inputs& eff, PackSettings& pack, bool has_explici
     eff.audio_channels = 2;
   }
   const std::vector<tela_audio_ref> eff_sa =
-      usable_canvas_audio ? standalone_audios(eff, pack.audio_mode, g0_prompt) : raw_sa;
+      usable_canvas_audio ? standalone_audios(eff, pack.audio_mode, g0_prompt, pack.audio_window) : raw_sa;
   const bool has_single_audio =
       (raw_guides.size() == 1 && !g0_prompt && raw_guides[0].audio != nullptr && eff_sa.empty()) ||
       ((raw_guides.empty() || prompt_only_guides) && eff_sa.size() == 1);
@@ -207,7 +211,7 @@ void resolve_render_audio(tela_inputs& eff, PackSettings& pack, bool has_explici
 Geometry geometry(const tela_inputs& in, const PackSettings& settings, const KeyframeInputs* keyframes) {
   const auto refuse = [](const std::string& what) { throw std::runtime_error("inputs: " + what); };
   const bool g0_prompt = settings.is_prompt_guide(0);
-  const std::vector<tela_video> guides = input_guides(in, settings.audio_mode, g0_prompt);
+  const std::vector<tela_video> guides = input_guides(in, settings.audio_mode, g0_prompt, settings.audio_window);
   for (int idx : settings.prompt_refs.guides) {
     if (idx < 0 || std::size_t(idx) >= guides.size())
       refuse("prompt-refs guide index " + std::to_string(idx) + " is out of range for " +
@@ -263,6 +267,7 @@ Geometry geometry(const tela_inputs& in, const PackSettings& settings, const Key
   Geometry g;
   g.is_remake = settings.is_remake;
   g.audio_mode = settings.audio_mode;
+  g.audio_window = settings.audio_window;
   g.visual_refmod_count = visual_refmod_count;
   if (in.frames == 1 || (in.frames == 0 && settings.is_image_model)) {
     g.frames = 1;
@@ -396,7 +401,7 @@ Geometry geometry(const tela_inputs& in, const PackSettings& settings, const Key
   g.sheet_width = g.sheets.empty() ? 0 : g.sheets[0].width;
   g.sheet_height = g.sheets.empty() ? 0 : g.sheets[0].height;
 
-  const std::vector<tela_audio_ref> sa_in = standalone_audios(in, settings.audio_mode, g0_prompt);
+  const std::vector<tela_audio_ref> sa_in = standalone_audios(in, settings.audio_mode, g0_prompt, settings.audio_window);
   const bool track_sa = g.audio_t > 0 && !settings.is_remake;
   if (track_sa) g.standalone_audios.reserve(sa_in.size());
   for (std::size_t i = 0; i < sa_in.size(); ++i) {

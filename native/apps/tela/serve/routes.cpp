@@ -697,12 +697,22 @@ void resolve_json_model(const serve_detail::ServerCore& s, nlohmann::json& j, st
 void preflight_validate_spec(const RenderSpec& spec, const engine::Family* family,
                              const std::optional<engine::ModelSpec>& mspec) {
   const engine::ModelSpec* sp = mspec ? &*mspec : nullptr;
-  if (const RefBundle parsed_refs = parse_refs(spec.refs); parsed_refs.has_prompt_refs()) {
-    std::vector<std::string> check_opts = spec.options;
+  std::vector<std::string> check_opts = spec.options;
+  if (spec.cfg > 0.0f) check_opts.push_back("cfg=" + std::format("{:g}", spec.cfg));
+  if (!spec.prompt_neg.empty()) check_opts.push_back("prompt-neg=" + spec.prompt_neg);
+  if (const RefBundle parsed_refs = parse_refs(spec.refs); parsed_refs.has_prompt_refs())
     check_opts.push_back("prompt-refs=" + prompt_refs_value(parsed_refs));
-    preflight_validate_options(check_opts, family, sp);
-  } else {
-    preflight_validate_options(spec.options, family, sp);
+  preflight_validate_options(check_opts, family, sp);
+
+  if (family && std::string_view(family->name) == "h3" && !(sp && sp->is_upscaler)) {
+    std::vector<std::string_view> views(check_opts.begin(), check_opts.end());
+    const engine::Options parsed = engine::parse(views);
+    const float eff_cfg = spec.cfg > 0.0f ? spec.cfg : parsed.cfg_scale;
+    const std::string_view eff_prompt_neg = !spec.prompt_neg.empty() ? std::string_view(spec.prompt_neg)
+                                                                     : std::string_view(parsed.prompt_neg);
+    if (eff_cfg > 1.0f && parse::trim(eff_prompt_neg).empty())
+      throw BadRequest("cfg: --cfg > 1.0 requires a non-empty --prompt-neg (negative prompt)", "prompt_neg", 400,
+                       "invalid_value");
   }
 }
 

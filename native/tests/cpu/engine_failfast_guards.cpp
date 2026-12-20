@@ -202,6 +202,14 @@ void test_geometry_and_cli_guards(const TempDir& tmp) {
   require(c1 == 1 && o1.find("--frames >= 5") != std::string::npos, "CLI rejects --ref <video> --frames 1: " + o1);
   const auto [c2, o2] = run_cli(bin, {"render", "--ref", guide_mp4, "--prompt", "hi", "-o", out_png});
   require(c2 == 1 && o2.find("--frames >= 5") != std::string::npos, "CLI rejects --ref <video> -o out.png: " + o2);
+  const std::string out_mp4 = (tmp.dir / "cfg_guard.mp4").string();
+  const auto [c3, o3] = run_cli(bin, {"render", "--cfg", "4.5", "--one-shot=off", "--prompt", "hi", "-o", out_mp4});
+  require(c3 == 1 && o3.find("--prompt-neg") != std::string::npos,
+          "CLI --one-shot=off rejects --cfg > 1 without --prompt-neg upfront: " + o3);
+  const auto [c4, o4] =
+      run_cli(bin, {"render", "--cfg", "4.5", "--prompt-neg", "   ", "--prompt", "hi", "-o", out_mp4});
+  require(c4 == 1 && o4.find("--prompt-neg") != std::string::npos,
+          "CLI rejects --cfg > 1 with whitespace-only --prompt-neg upfront: " + o4);
 
   engine::PackSettings ff_s;
   ff_s.is_facefix = true;
@@ -264,6 +272,10 @@ void test_render_compat_matrix() {
   g_ma3.standalone_audios = {{48000, 48000, 40, 0}, {48000, 48000, 40, 0}, {48000, 48000, 40, 0}};
   engine::Geometry g_prompt_only = g_guide;
   g_prompt_only.guides[0].is_prompt_only = true;
+  engine::Geometry g_i2v = g_t2v;
+  g_i2v.sheets.push_back({512, 512, 512, 512, 0, false});
+  engine::Geometry g_ref2va = g_guide_aud;
+  g_ref2va.sheets.push_back({512, 512, 512, 512, 0, false});
 
   using AM = engine::AudioMode;
   using AW = engine::AudioWindow;
@@ -279,7 +291,23 @@ void test_render_compat_matrix() {
   };
   const Case cases[] = {
       {"windowed + dwd", &g_t2v, &win, {.has_dwd_adapter = true, .audio_mode = AM::generate}, "--dwd-adapter"},
-      {"windowed + cfg>1", &g_t2v, &win, {.cfg_scale = 2.f, .audio_mode = AM::generate}, "--cfg"},
+      {"windowed + cfg>1", &g_t2v, &win, {.cfg_scale = 2.f, .prompt_neg = "blurry", .audio_mode = AM::generate}, "MultiDiffusion"},
+      {"T2V cfg>1 missing prompt-neg", &g_t2v, &single, {.cfg_scale = 4.5f, .audio_mode = AM::generate}, "--prompt-neg"},
+      {"T2V cfg>1 whitespace prompt-neg", &g_t2v, &single, {.cfg_scale = 4.5f, .prompt_neg = "  \t\r\n ", .audio_mode = AM::generate}, "--prompt-neg"},
+      {"T2V cfg>1 valid prompt-neg ok", &g_t2v, &single, {.cfg_scale = 4.5f, .prompt_neg = "blurry", .audio_mode = AM::generate}, ""},
+      {"I2V cfg>1 missing prompt-neg", &g_i2v, &single, {.cfg_scale = 4.5f, .audio_mode = AM::generate}, "--prompt-neg"},
+      {"I2V cfg>1 whitespace prompt-neg", &g_i2v, &single, {.cfg_scale = 4.5f, .prompt_neg = "\n\t  ", .audio_mode = AM::generate}, "--prompt-neg"},
+      {"I2V cfg>1 valid prompt-neg ok", &g_i2v, &single, {.cfg_scale = 4.5f, .prompt_neg = "deformed", .audio_mode = AM::generate}, ""},
+      {"Ref2VA cfg>1 missing prompt-neg", &g_ref2va, &single, {.cfg_scale = 4.5f, .audio_mode = AM::forced}, "--prompt-neg"},
+      {"Ref2VA cfg>1 whitespace prompt-neg", &g_ref2va, &single, {.cfg_scale = 4.5f, .prompt_neg = "   ", .audio_mode = AM::forced}, "--prompt-neg"},
+      {"Ref2VA cfg>1 valid prompt-neg ok", &g_ref2va, &single, {.cfg_scale = 4.5f, .prompt_neg = "artifacts", .audio_mode = AM::forced}, ""},
+      {"cfg==1.0 empty prompt-neg ok", &g_t2v, &single, {.cfg_scale = 1.0f, .audio_mode = AM::generate}, ""},
+      {"cfg<1.0 empty prompt-neg ok", &g_t2v, &single, {.cfg_scale = 0.5f, .audio_mode = AM::generate}, ""},
+      {"cfg==0.0 empty prompt-neg ok", &g_t2v, &single, {.cfg_scale = 0.0f, .audio_mode = AM::generate}, ""},
+      {"SLG standalone cfg==1.0 empty prompt-neg ok", &g_t2v, &single, {.cfg_scale = 1.0f, .audio_mode = AM::generate, .has_guidance = true}, ""},
+      {"SLG + cfg>1 empty prompt-neg rejected", &g_t2v, &single, {.cfg_scale = 3.0f, .audio_mode = AM::generate, .has_guidance = true}, "--prompt-neg"},
+      {"SLG + cfg>1 whitespace prompt-neg rejected", &g_t2v, &single, {.cfg_scale = 3.0f, .prompt_neg = " \t ", .audio_mode = AM::generate, .has_guidance = true}, "--prompt-neg"},
+      {"SLG + cfg>1 valid prompt-neg ok", &g_t2v, &single, {.cfg_scale = 3.0f, .prompt_neg = "blurry", .audio_mode = AM::generate, .has_guidance = true}, ""},
       {"windowed + stop-after-step", &g_t2v, &win, {.audio_mode = AM::generate, .stop_after_step = 6}, "pass --window-frames 0"},
       {"stop-after-step single-pass ok", &g_t2v, &single, {.audio_mode = AM::generate, .stop_after_step = 6}, ""},
       {"windowed + kf-until + kf", &g_kf, &win, {.keyframe_until = 0.8f, .audio_mode = AM::generate}, "--keyframe-until"},
@@ -325,6 +353,14 @@ void test_render_compat_matrix() {
   };
   for (const Case& tc : cases)
     expect(tc.name, check::error_of([&] { engine::check_render_compat(*tc.g, *tc.wp, tc.c); }), tc.needle);
+
+  bool caught_val = false;
+  try {
+    engine::check_render_compat(g_ref2va, single, {.cfg_scale = 4.5f, .prompt_neg = "   ", .audio_mode = AM::forced});
+  } catch (const engine::ValidationError& err) {
+    caught_val = (err.param == "prompt-neg");
+  }
+  require(caught_val, "blank --prompt-neg with --cfg > 1 throws ValidationError(param='prompt-neg')");
 }
 
 void test_canvas_audio_matrix() {

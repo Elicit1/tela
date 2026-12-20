@@ -1,5 +1,6 @@
 #include "models/common/quantize.h"
 #include "models/h3/dit_weights_internal.h"
+#include "tela/engine.h"
 
 #include "core/log.h"
 #include "core/math.h"
@@ -108,6 +109,21 @@ struct QuantConfig {
     return "blocks.0.attn.qkv_proj";
   }
   const char* hadamard_label() const { return hadamard == linear::nvfp4::k_block_elems ? "16" : "none"; }
+  detail::QuantMetadataInput metadata_input(bool self_contained, const std::filesystem::path& act_scales_path,
+                                            std::string_view schema_tag) const {
+    return {.format = format,
+            .int4_opts = int4_opts,
+            .group_size = group_size,
+            .max_rank = max_rank,
+            .hadamard = hadamard,
+            .use_hess = use_hess,
+            .av_lambda = av_lambda,
+            .keep_int8_mask = keep_int8_mask,
+            .cal_name = cal_name,
+            .self_contained = self_contained,
+            .act_scales_path = act_scales_path,
+            .schema_tag = schema_tag};
+  }
   std::string nvfp4_schema_tag(std::string_view hess_id) const {
     std::string out = quant::nvfp4_cache_tag(hadamard, max_rank, k_nvfp4_cache_schema_version, cal_name);
     if (use_hess) out += std::format("hess={}|av_lam={:.4g}|", hess_id, av_lambda);
@@ -467,37 +483,72 @@ void append_layer_specs(const QuantConfig& cfg, std::span<const quant::LinearSpe
   }
 }
 
-std::vector<std::pair<std::string, std::string>> build_metadata(const QuantConfig& cfg, bool self_contained,
-                                                                const std::filesystem::path& act_scales_path,
-                                                                std::string_view schema_tag) {
-  std::vector<std::pair<std::string, std::string>> meta;
-  if (cfg.is_nvfp4()) {
-    meta = {{"format", "nvfp4"}, {"self_contained", self_contained ? "true" : "false"},
-            {"block_size", std::to_string(linear::nvfp4::k_block_elems)}, {"scale_dtype", "F8_E4M3"},
-            {"hadamard", cfg.hadamard_label()}, {"svd_rank", std::to_string(cfg.max_rank)},
-            {"calibration", std::string(cfg.cal_name)}, {"cache_tag", std::string(schema_tag)},
-            {"weight_scale_search", "awq_4over6"},
-            {"act_scales", cfg.use_hess ? "hessian_av" : act_scales_path.filename().string()}};
-  } else {
-    const auto& o = cfg.int4_opts;
-    const bool diag_gptq = !cfg.use_hess && o.diag_gptq && o.gamma > 0.f && cfg.group_size == 256;
-    meta = {
-        {"calibrator", cfg.use_hess ? "native_full_hessian_gptq" : (diag_gptq ? "native_hsvd_diag_gptq" : "native_hsvd_rtn")},
-        {"clip_w", cfg.use_hess ? "gptq_10pt" : (o.clip_w <= 0.f ? "auto_10pt" : std::format("{:.3g}", o.clip_w))},
-        {"damping", std::format("{:.3g}", o.damping)}, {"diag_gptq", diag_gptq ? "true" : "false"},
-        {"format", self_contained ? "tela_w4a4_v1" : "h3_svdquant_w4a4_v1"}, {"gamma", std::format("{:.3g}", o.gamma)},
-        {"group_size", std::to_string(cfg.group_size)}, {"hadamard", "walsh"}, {"iters", std::to_string(o.iters)},
-        {"rank", std::to_string(cfg.max_rank)}, {"smooth_alpha", std::format("{:.3g}", o.alpha)},
-        {"smooth_stat", "rms"}, {"symmetric_7", "False"},
-    };
-    if (cfg.use_hess) meta.emplace_back("group_actorder", "true");
-    if (!cfg.use_hess && !act_scales_path.empty()) meta.emplace_back("act_scales", act_scales_path.filename().string());
-    if (cfg.use_hess) meta.emplace_back("act_scales", "hessian_av");
-    if (self_contained) meta.emplace_back("self_contained", "true");
+struct QuantMetadataFields {
+  bool is_nvfp4 = false;
+  bool self_contained = false;
+  std::string format;
+  std::string self_contained_str;
+  std::string group_size;
+  std::string hadamard;
+  std::string rank;
+  std::string calibrator;
+  std::string act_scales;
+  std::string scale_dtype;
+  std::string cache_tag;
+  std::string weight_scale_search;
+  std::string clip_w;
+  std::string damping;
+  std::string diag_gptq;
+  std::string gamma;
+  std::string iters;
+  std::string smooth_alpha;
+  std::string smooth_stat;
+  std::string symmetric_7;
+  std::string group_actorder;
+  std::string av_lambda;
+  std::string keep_int8_blocks;
+};
+
+QuantMetadataFields populate_quant_metadata_fields(const detail::QuantMetadataInput& in) {
+  QuantMetadataFields f;
+  f.is_nvfp4 = (in.format == quant::Format::nvfp4);
+  f.self_contained = in.self_contained;
+  f.self_contained_str = in.self_contained ? "true" : "false";
+  f.rank = std::to_string(in.max_rank);
+  if (in.use_hess) {
+    f.act_scales = "hessian_av";
+    f.av_lambda = std::format("{:.4g}", in.av_lambda);
+  } else if (!in.act_scales_path.empty()) {
+    f.act_scales = in.act_scales_path.filename().string();
   }
-  if (cfg.use_hess) meta.emplace_back("av_lambda", std::format("{:.4g}", cfg.av_lambda));
-  if (cfg.keep_int8_mask != 0) meta.emplace_back("keep_int8_blocks", format_keep_int8_blocks(cfg.keep_int8_mask));
-  return meta;
+  if (in.keep_int8_mask != 0) f.keep_int8_blocks = format_keep_int8_blocks(in.keep_int8_mask);
+
+  if (f.is_nvfp4) {
+    f.format = "nvfp4";
+    f.group_size = std::to_string(linear::nvfp4::k_block_elems);
+    f.scale_dtype = "F8_E4M3";
+    f.hadamard = (in.hadamard == linear::nvfp4::k_block_elems) ? "16" : "none";
+    f.calibrator = std::string(in.cal_name);
+    f.cache_tag = std::string(in.schema_tag);
+    f.weight_scale_search = "awq_4over6";
+  } else {
+    const auto& o = in.int4_opts;
+    const bool diag = !in.use_hess && o.diag_gptq && o.gamma > 0.f && in.group_size == 256;
+    f.format = in.self_contained ? "tela_w4a4_v1" : "h3_svdquant_w4a4_v1";
+    f.group_size = std::to_string(in.group_size);
+    f.hadamard = "walsh";
+    f.calibrator = in.use_hess ? "native_full_hessian_gptq" : (diag ? "native_hsvd_diag_gptq" : "native_hsvd_rtn");
+    f.clip_w = in.use_hess ? "gptq_10pt" : (o.clip_w <= 0.f ? "auto_10pt" : std::format("{:.3g}", o.clip_w));
+    f.damping = std::format("{:.3g}", o.damping);
+    f.diag_gptq = diag ? "true" : "false";
+    f.gamma = std::format("{:.3g}", o.gamma);
+    f.iters = std::to_string(o.iters);
+    f.smooth_alpha = std::format("{:.3g}", o.alpha);
+    f.smooth_stat = "rms";
+    f.symmetric_7 = "False";
+    if (in.use_hess) f.group_actorder = "true";
+  }
+  return f;
 }
 
 std::filesystem::path hessian_anchor_file(const std::filesystem::path& hess_dir) {
@@ -908,7 +959,7 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
     return !f.empty() ? f : n.parent_path().filename().string();
   };
   const std::string schema_tag = cfg.is_nvfp4() ? cfg.nvfp4_schema_tag(leaf_name(opts.hessians_dir)) : std::string{};
-  auto meta = build_metadata(cfg, true, act_scales_path, schema_tag);
+  auto meta = detail::build_metadata(cfg.metadata_input(true, act_scales_path, schema_tag));
   if (const auto it = file.metadata().find("config"); it != file.metadata().end())
     meta.emplace_back("config", it->second);
   meta.insert(meta.end(), basis_export.metadata.begin(), basis_export.metadata.end());
@@ -1341,6 +1392,82 @@ void write_export_prefix(Load& l, const ExportPrefix& prefix, void* d_ref_out, S
   }
 }
 
+std::vector<std::pair<std::string, std::string>> build_metadata(const QuantMetadataInput& in) {
+  const QuantMetadataFields f = populate_quant_metadata_fields(in);
+  std::vector<std::pair<std::string, std::string>> meta;
+  meta.reserve(40);
+  auto emit = [&](std::string key, std::string val) { meta.emplace_back(std::move(key), std::move(val)); };
+
+  if (f.is_nvfp4) {
+    emit("format", f.format);
+    emit("self_contained", f.self_contained_str);
+    emit("block_size", f.group_size);
+    emit("scale_dtype", f.scale_dtype);
+    emit("hadamard", f.hadamard);
+    emit("svd_rank", f.rank);
+    emit("calibration", f.calibrator);
+    emit("cache_tag", f.cache_tag);
+    emit("weight_scale_search", f.weight_scale_search);
+    emit("act_scales", f.act_scales);
+  } else {
+    emit("calibrator", f.calibrator);
+    emit("clip_w", f.clip_w);
+    emit("damping", f.damping);
+    emit("diag_gptq", f.diag_gptq);
+    emit("format", f.format);
+    emit("gamma", f.gamma);
+    emit("group_size", f.group_size);
+    emit("hadamard", f.hadamard);
+    emit("iters", f.iters);
+    emit("rank", f.rank);
+    emit("smooth_alpha", f.smooth_alpha);
+    emit("smooth_stat", f.smooth_stat);
+    emit("symmetric_7", f.symmetric_7);
+    if (!f.group_actorder.empty()) emit("group_actorder", f.group_actorder);
+    if (!f.act_scales.empty()) emit("act_scales", f.act_scales);
+    if (f.self_contained) emit("self_contained", f.self_contained_str);
+  }
+  if (!f.av_lambda.empty()) emit("av_lambda", f.av_lambda);
+  if (!f.keep_int8_blocks.empty()) emit("keep_int8_blocks", f.keep_int8_blocks);
+
+  emit("tela.schema", "1");
+  emit("tela.version", TELA_VERSION);
+  emit("tela.family", "h3");
+  emit("tela.role", "dit");
+  emit("tela.quant.format", f.format);
+  emit("tela.quant.self_contained", f.self_contained_str);
+  emit("tela.quant.group_size", f.group_size);
+  emit("tela.quant.hadamard", f.hadamard);
+  emit("tela.quant.rank", f.rank);
+  emit("tela.quant.calibrator", f.calibrator);
+  if (!f.act_scales.empty() || f.is_nvfp4) emit("tela.quant.act_scales", f.act_scales);
+  if (f.is_nvfp4) {
+    emit("tela.quant.scale_dtype", f.scale_dtype);
+    emit("tela.quant.cache_tag", f.cache_tag);
+    emit("tela.quant.weight_scale_search", f.weight_scale_search);
+  } else {
+    emit("tela.quant.clip_w", f.clip_w);
+    emit("tela.quant.damping", f.damping);
+    emit("tela.quant.diag_gptq", f.diag_gptq);
+    emit("tela.quant.gamma", f.gamma);
+    emit("tela.quant.iters", f.iters);
+    emit("tela.quant.smooth_alpha", f.smooth_alpha);
+    emit("tela.quant.smooth_stat", f.smooth_stat);
+    emit("tela.quant.symmetric_7", f.symmetric_7);
+    if (!f.group_actorder.empty()) emit("tela.quant.group_actorder", f.group_actorder);
+  }
+  if (!f.av_lambda.empty()) emit("tela.quant.av_lambda", f.av_lambda);
+  if (!f.keep_int8_blocks.empty()) emit("tela.quant.keep_int8_blocks", f.keep_int8_blocks);
+
+  emit("tela.arch.blocks", std::to_string(block_count));
+  emit("tela.arch.hidden", std::to_string(hidden));
+  emit("tela.arch.heads", std::to_string(heads));
+  emit("tela.arch.head_dim", std::to_string(head_dim));
+  emit("tela.arch.ffn", std::to_string(ffn));
+  emit("tela.arch.latent_channels", std::to_string(latent_channels));
+  return meta;
+}
+
 int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scratch,
                           const std::filesystem::path& checkpoint, bool self_contained, const W4A4LoadOptions& opts,
                           const H3Linears& linears, std::size_t effective_budget_bytes,
@@ -1381,7 +1508,8 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
   CalibSession session(cfg, quant::layer_bounds(specs), opts.hessians_dir, act_scales_path, true);
   std::vector<TensorSpec> file_specs;
   append_layer_specs(cfg, specs, file_specs);
-  SafetensorsStreamWriter writer(cache.path, file_specs, build_metadata(cfg, false, act_scales_path, cache.schema_tag));
+  SafetensorsStreamWriter writer(cache.path, file_specs,
+                                 detail::build_metadata(cfg.metadata_input(false, act_scales_path, cache.schema_tag)));
 
   const std::size_t fold_gemm_bytes = blk_factor_bytes > 0 ? k_fold_gemm_scratch_bytes : 0;
   const int resident = detail::load_dit_blocks(

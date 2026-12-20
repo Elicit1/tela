@@ -631,29 +631,43 @@ std::filesystem::path find_matching_safetensors(std::span<const parse::ModelRoot
     for (const parse::ModelRoot& rt : roots) {
       if (rt.dir.empty()) continue;
       for (const std::string_view folder : folders) {
-        const fs::path cand = rt.dir / folder / name;
+        const fs::path dir = rt.dir / folder;
+        const fs::path cand = dir / name;
         if (fs::is_regular_file(cand, ec) && !ec) return cand;
+        if (parse::allows_nested_lookup(folder)) {
+          for (const fs::path& sub : parse::sorted_subdirs(dir)) {
+            const fs::path nested_cand = sub / name;
+            if (fs::is_regular_file(nested_cand, ec) && !ec) return nested_cand;
+          }
+        }
       }
     }
   }
-  std::vector<fs::path> hits;
+  std::vector<fs::path> flat_hits, nested_hits;
+  auto scan_dir = [&](const fs::path& dir, std::vector<fs::path>& dst) {
+    if (!fs::is_directory(dir, ec) || ec) return;
+    for (const auto& de : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+      if (!fs::is_regular_file(de.path(), ec) || ec) continue;
+      const std::string low = parse::ascii_lower(de.path().filename().string());
+      if (!low.ends_with(".safetensors")) continue;
+      if (!substr_a.empty() && low.find(substr_a) == std::string::npos) continue;
+      if (!substr_b.empty() && low.find(substr_b) == std::string::npos) continue;
+      if (!exclude_a.empty() && low.find(exclude_a) != std::string::npos) continue;
+      if (!exclude_b.empty() && low.find(exclude_b) != std::string::npos) continue;
+      dst.push_back(de.path());
+    }
+  };
   for (const parse::ModelRoot& rt : roots) {
     if (rt.dir.empty()) continue;
     for (const std::string_view folder : folders) {
       const fs::path dir = rt.dir / folder;
-      if (!fs::is_directory(dir, ec) || ec) continue;
-      for (const auto& de : fs::directory_iterator(dir, ec)) {
-        if (!fs::is_regular_file(de.path(), ec) || ec) continue;
-        const std::string low = parse::ascii_lower(de.path().filename().string());
-        if (!low.ends_with(".safetensors")) continue;
-        if (!substr_a.empty() && low.find(substr_a) == std::string::npos) continue;
-        if (!substr_b.empty() && low.find(substr_b) == std::string::npos) continue;
-        if (!exclude_a.empty() && low.find(exclude_a) != std::string::npos) continue;
-        if (!exclude_b.empty() && low.find(exclude_b) != std::string::npos) continue;
-        hits.push_back(de.path());
+      scan_dir(dir, flat_hits);
+      if (parse::allows_nested_lookup(folder)) {
+        for (const fs::path& sub : parse::sorted_subdirs(dir)) scan_dir(sub, nested_hits);
       }
     }
   }
+  std::vector<fs::path>& hits = !flat_hits.empty() ? flat_hits : nested_hits;
   if (hits.empty()) return {};
   std::sort(hits.begin(), hits.end());
   return hits.front();

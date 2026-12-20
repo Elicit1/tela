@@ -145,7 +145,7 @@ struct AudioWindow {
 };
 
 constexpr bool is_partial_audio_lock(AudioMode mode, AudioWindow window) noexcept {
-  return mode == AudioMode::forced && window.active();
+  return (mode == AudioMode::forced || mode == AudioMode::locked_latent) && window.active();
 }
 
 constexpr bool needs_audio_decode(AudioMode mode, AudioWindow window) noexcept {
@@ -225,6 +225,7 @@ struct Geometry {
   bool extend_canvas_inherited = false;
   bool is_remake = false;
   AudioMode audio_mode = AudioMode::forced;
+  AudioWindow audio_window{};
   int visual_refmod_count = 0;
   std::vector<int> pins;
   std::vector<int> pinned_sheets;
@@ -275,12 +276,12 @@ struct Geometry {
 
 std::vector<tela_picture> input_sheets(const tela_inputs& inputs);
 std::vector<tela_video> input_guides(const tela_inputs& inputs, AudioMode audio_mode = AudioMode::forced,
-                                     bool guide0_prompt_only = false);
+                                     bool guide0_prompt_only = false, AudioWindow audio_window = {});
 std::vector<tela_audio_ref> input_audios(const tela_inputs& inputs);
 std::vector<tela_audio_ref> standalone_audios(const tela_inputs& inputs, AudioMode audio_mode = AudioMode::forced,
-                                              bool guide0_prompt_only = false);
+                                              bool guide0_prompt_only = false, AudioWindow audio_window = {});
 tela_audio_ref forced_audio_source(const tela_inputs& inputs, AudioMode audio_mode = AudioMode::forced,
-                                   bool guide0_prompt_only = false);
+                                   bool guide0_prompt_only = false, AudioWindow audio_window = {});
 void resolve_render_audio(tela_inputs& eff, PackSettings& pack, bool has_explicit_audio_mode,
                           std::vector<float>& canvas_audio_buf, inpaint::CanvasMedia& canvas, int canvas_frames,
                           bool has_canvas_audio_latent = false);

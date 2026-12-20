@@ -261,10 +261,11 @@ Cache::Result Cache::refresh(const tela_inputs& in, const Geometry& g, bool is_b
   const Encoders& enc = encoders ? *encoders : encoders_;
   const std::vector<tela_picture> pics = input_sheets(in);
   const std::vector<tela_video> guides_in =
-      g.guides.empty() ? std::vector<tela_video>{} : input_guides(in, g.audio_mode, g.is_guide0_prompt_only());
+      g.guides.empty() ? std::vector<tela_video>{}
+                       : input_guides(in, g.audio_mode, g.is_guide0_prompt_only(), g.audio_window);
   const std::vector<tela_audio_ref> audios_in =
       g.standalone_audios.empty() ? std::vector<tela_audio_ref>{}
-                                  : standalone_audios(in, g.audio_mode, g.is_guide0_prompt_only());
+                                  : standalone_audios(in, g.audio_mode, g.is_guide0_prompt_only(), g.audio_window);
   if (!in.prompt) throw std::runtime_error("cache: the prompt is required");
   if (guides_in.size() != g.guides.size()) throw std::runtime_error("cache: guide count does not match geometry");
   if (audios_in.size() != g.standalone_audios.size())

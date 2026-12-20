@@ -2700,6 +2700,168 @@ int main(int argc, char** argv) {
                       dr_hf.env_overrides.count("HF_HOME") == 1,
                   "doctor surfaces hf_cache root, cached checkpoint, and HF_HOME override");
         }
+
+        {
+          require(tela::parse::allows_nested_lookup("vae") && tela::parse::allows_nested_lookup("loras"),
+                  "allows_nested_lookup permits vae and loras");
+          for (std::string_view flat_folder :
+               {"diffusion_models", "text_encoders", "vae_approx", "upscale_models", "controlnet", ""}) {
+            require(!tela::parse::allows_nested_lookup(flat_folder),
+                    std::string("allows_nested_lookup rejects flat folder: ") + std::string(flat_folder));
+          }
+
+          const fs::path nbase = mr_base / "nested_lookup";
+          const fs::path nr0 = nbase / "r0";
+          const fs::path nr1 = nbase / "r1";
+          fs::create_directories(nr0 / "vae" / "z_sub");
+          fs::create_directories(nr0 / "vae" / "a_sub");
+          fs::create_directories(nr0 / "vae" / "h3");
+          fs::create_directories(nr0 / "vae" / "a" / "b");
+          fs::create_directories(nr0 / "vae_approx" / "h3");
+          fs::create_directories(nr0 / "loras" / "style");
+          fs::create_directories(nr0 / "diffusion_models" / "sub");
+          fs::create_directories(nr0 / "text_encoders" / "sub");
+          fs::create_directories(nr1 / "vae");
+
+          { std::ofstream(nr0 / "vae" / "flat_only.safetensors") << "f"; }
+          { std::ofstream(nr0 / "vae" / "h3" / "nested_only.safetensors") << "n"; }
+          { std::ofstream(nr0 / "vae" / "h3" / "wan_family_vae.safetensors") << "w"; }
+          { std::ofstream(nr0 / "vae" / "a" / "b" / "deep.safetensors") << "d3"; }
+          { std::ofstream(nr0 / "vae_approx" / "h3" / "decoy.safetensors") << "decoy"; }
+          { std::ofstream(nr0 / "vae" / "z_sub" / "dup.safetensors") << "z"; }
+          { std::ofstream(nr0 / "vae" / "a_sub" / "dup.safetensors") << "a"; }
+          { std::ofstream(nr0 / "vae" / "flat_wins.safetensors") << "flat"; }
+          { std::ofstream(nr0 / "vae" / "a_sub" / "flat_wins.safetensors") << "nested"; }
+          { std::ofstream(nr0 / "vae" / "h3" / "root_wins.safetensors") << "r0"; }
+          { std::ofstream(nr1 / "vae" / "root_wins.safetensors") << "r1"; }
+          { std::ofstream(nr0 / "loras" / "style" / "pika.safetensors") << "l"; }
+          { std::ofstream(nr0 / "diffusion_models" / "sub" / "nested_ckpt.safetensors") << "dm"; }
+          { std::ofstream(nr0 / "text_encoders" / "sub" / "nested_te.safetensors") << "te"; }
+
+          const auto sdirs = tela::parse::sorted_subdirs(nr0 / "vae");
+          require(sdirs.size() == 4 && sdirs[0].filename() == "a" && sdirs[1].filename() == "a_sub" &&
+                      sdirs[2].filename() == "h3" && sdirs[3].filename() == "z_sub",
+                  "sorted_subdirs returns deterministic sorted immediate subdirs");
+
+          const std::array<tela::parse::ModelRoot, 2> nroots = {{{nr0, "explicit"}, {nr1, "comfyui"}}};
+          const std::array<tela::parse::ModelRoot, 1> iso_nroot = {{{nr0, "explicit"}}};
+
+          require(tela::parse::resolve_model("flat_only.safetensors", "vae", iso_nroot, "vae") ==
+                      nr0 / "vae" / "flat_only.safetensors",
+                  "flat vae lookup resolves");
+          require(tela::parse::resolve_model("vae/flat_only.safetensors", "vae", iso_nroot, "vae") ==
+                      nr0 / "vae" / "flat_only.safetensors",
+                  "prefixed flat vae/file resolves");
+          require(tela::parse::resolve_model("nested_only.safetensors", "vae", iso_nroot, "vae") ==
+                      nr0 / "vae" / "h3" / "nested_only.safetensors",
+                  "bare filename resolves depth-2 vae/<sub1>/file");
+          require(tela::parse::resolve_model("h3/nested_only.safetensors", "vae", iso_nroot, "vae") ==
+                      nr0 / "vae" / "h3" / "nested_only.safetensors",
+                  "sub/file resolves depth-2 vae/<sub1>/file");
+          require(tela::parse::resolve_model("vae/h3/nested_only.safetensors", "vae", iso_nroot, "vae") ==
+                      nr0 / "vae" / "h3" / "nested_only.safetensors",
+                  "vae/sub/file resolves depth-2 vae/<sub1>/file");
+          require(tela::parse::resolve_model("pika.safetensors", "loras", iso_nroot, "lora") ==
+                      nr0 / "loras" / "style" / "pika.safetensors" &&
+                      tela::parse::resolve_model("loras/style/pika.safetensors", "loras", iso_nroot, "lora") ==
+                          nr0 / "loras" / "style" / "pika.safetensors",
+                  "loras resolves both bare and prefixed depth-2");
+
+          const std::array<std::string_view, 1> nested_names = {"nested_only.safetensors"};
+          require(tela::parse::find_first_file(iso_nroot, "vae", nested_names) ==
+                      nr0 / "vae" / "h3" / "nested_only.safetensors",
+                  "find_first_file discovers depth-2 vae/<sub1>/file");
+          const std::array<std::string_view, 1> vae_folders = {"vae"};
+          const std::array<std::string_view, 1> no_pref = {"missing_pref.safetensors"};
+          require(tela::quant::find_matching_safetensors(iso_nroot, vae_folders, no_pref, "wan_family", "") ==
+                      nr0 / "vae" / "h3" / "wan_family_vae.safetensors",
+                  "find_matching_safetensors discovers depth-2 vae/<sub1>/file");
+          require(tela::quant::find_matching_safetensors(iso_nroot, vae_folders, no_pref, "flat_wins", "") ==
+                      nr0 / "vae" / "flat_wins.safetensors",
+                  "find_matching_safetensors prefers flat vae over nested");
+
+          require(!check::error_of([&] {
+                    (void)tela::parse::resolve_model("deep.safetensors", "vae", iso_nroot, "vae");
+                  }).empty(),
+                  "bare filename rejects depth-3 vae/a/b/deep.safetensors");
+          require(tela::parse::resolve_model("vae/a/b/deep.safetensors", "vae", iso_nroot, "vae") ==
+                      fs::path("vae/a/b/deep.safetensors") &&
+                      tela::parse::resolve_model("a/b/deep.safetensors", "vae", iso_nroot, "vae") ==
+                          fs::path("a/b/deep.safetensors"),
+                  "depth-3+ vae/a/b/x and a/b/x are never resolved under model roots");
+          const std::array<std::string_view, 1> deep_names = {"deep.safetensors"};
+          require(tela::parse::find_first_file(iso_nroot, "vae", deep_names).empty(),
+                  "find_first_file ignores depth-3 vae/a/b/deep.safetensors");
+
+          for (const char* bad_rel : {"vae/../flat_only.safetensors", "vae/./flat_only.safetensors", "vae/h3/", "h3/"}) {
+            require(tela::parse::resolve_model(bad_rel, "vae", iso_nroot, "vae") == fs::path(bad_rel),
+                    std::string("dot segments and trailing slashes bypass root lookup: ") + bad_rel);
+          }
+
+          require(!check::error_of([&] {
+                    (void)tela::parse::resolve_model("nested_ckpt.safetensors", "diffusion_models", iso_nroot,
+                                                     "checkpoint");
+                  }).empty(),
+                  "diffusion_models stays flat for bare filename");
+          require(tela::parse::resolve_model("diffusion_models/sub/nested_ckpt.safetensors", "diffusion_models",
+                                             iso_nroot, "checkpoint") ==
+                      fs::path("diffusion_models/sub/nested_ckpt.safetensors") &&
+                      tela::parse::resolve_model("sub/nested_ckpt.safetensors", "diffusion_models", iso_nroot,
+                                                 "checkpoint") == fs::path("sub/nested_ckpt.safetensors"),
+                  "diffusion_models rejects nested prefix lookup");
+          require(!check::error_of([&] {
+                    (void)tela::parse::resolve_model("nested_te.safetensors", "text_encoders", iso_nroot,
+                                                     "text_encoder");
+                  }).empty(),
+                  "text_encoders stays flat for bare filename");
+          const std::array<std::string_view, 1> ckpt_names = {"nested_ckpt.safetensors"};
+          require(tela::parse::find_first_file(iso_nroot, "diffusion_models", ckpt_names).empty(),
+                  "find_first_file keeps diffusion_models flat");
+
+          const std::array<std::string_view, 2> approx_and_vae = {"vae_approx", "vae"};
+          require(!check::error_of([&] {
+                    (void)tela::parse::resolve_model("vae/h3/decoy.safetensors", approx_and_vae, iso_nroot, "vae", true);
+                  }).empty(),
+                  "multi-folder vae/h3/decoy never probes vae_approx/h3/decoy");
+          require(!check::error_of([&] {
+                    (void)tela::parse::resolve_model("h3/decoy.safetensors", approx_and_vae, iso_nroot, "vae", true);
+                  }).empty(),
+                  "multi-folder h3/decoy never probes vae_approx/h3/decoy");
+          require(tela::parse::resolve_model("vae/h3/missing.safetensors", approx_and_vae, iso_nroot, "vae", false) ==
+                      nr0 / "vae" / "h3" / "missing.safetensors",
+                  "multi-folder required=false miss avoids double vae/vae/ and avoids vae_approx/h3/");
+          require(tela::parse::resolve_model("h3/missing.safetensors", approx_and_vae, iso_nroot, "vae", false) ==
+                      nr0 / "vae" / "h3" / "missing.safetensors",
+                  "multi-folder sub/file required=false miss targets vae/sub/file");
+          require(tela::parse::resolve_model("vae/h3/nested_only.safetensors", approx_and_vae, iso_nroot, "vae", true) ==
+                      nr0 / "vae" / "h3" / "nested_only.safetensors",
+                  "multi-folder vae/sub/file hits vae/sub/file cleanly");
+
+          require(tela::parse::resolve_model("dup.safetensors", "vae", iso_nroot, "vae") ==
+                      nr0 / "vae" / "a_sub" / "dup.safetensors",
+                  "deterministic sorted shadowing picks a_sub over z_sub");
+          require(tela::parse::resolve_model("flat_wins.safetensors", "vae", iso_nroot, "vae") ==
+                      nr0 / "vae" / "flat_wins.safetensors",
+                  "flat vae file wins over nested subdir file in same root");
+          require(tela::parse::resolve_model("root_wins.safetensors", "vae", nroots, "vae") ==
+                      nr0 / "vae" / "h3" / "root_wins.safetensors",
+                  "higher-priority root nested vae wins over lower-priority root flat vae");
+
+          cli::DoctorReport dr_nested;
+          cli::scan_models(dr_nested, iso_nroot);
+          auto has_item = [](const std::vector<std::string>& v, std::string_view needle) {
+            return std::find(v.begin(), v.end(), needle) != v.end();
+          };
+          require(has_item(dr_nested.vaes, "flat_only.safetensors") &&
+                      has_item(dr_nested.vaes, "h3/nested_only.safetensors") &&
+                      has_item(dr_nested.vaes, "a_sub/dup.safetensors") &&
+                      has_item(dr_nested.vaes, "z_sub/dup.safetensors") &&
+                      !has_item(dr_nested.vaes, "a/b/deep.safetensors") &&
+                      !has_item(dr_nested.vaes, "deep.safetensors"),
+                  "doctor scan_models lists flat and depth-2 vae/<family>/ while ignoring depth-3");
+          require(has_item(dr_nested.loras, "style/pika.safetensors"),
+                  "doctor scan_models lists depth-2 loras/<subdir>/");
+        }
       }
       {
         const model::Options kf = parse({"first-frame=start.png", "last-frame=end.png"});

@@ -2,6 +2,8 @@
 #include "core/safetensors.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "models/h3/dit.h"
+#include "models/h3/dit_weights_internal.h"
+#include "tela/engine.h"
 
 #include <array>
 #include <cstdint>
@@ -193,6 +195,140 @@ int main() {
       require(model::has_nvfp4_blocks(st) && model::is_self_contained_nvfp4(st),
               "mixed NVFP4 checkpoint with block 0 in INT8 must still detect NVFP4");
       require(!model::has_w4a4_blocks(st), "mixed NVFP4 must not report W4A4");
+    }
+
+    {
+      int idx = 0;
+      auto roundtrip = [&](const model::detail::QuantMetadataInput& in) {
+        const auto meta_vec = model::detail::build_metadata(in);
+        const fs::path p = tmp.dir / ("meta_rt_" + std::to_string(idx++) + ".safetensors");
+        std::vector<float> buf(4, 1.f);
+        std::vector<std::pair<std::string, TensorView>> entries = {
+            {"probe", {Dtype::f32, {4}, reinterpret_cast<const std::byte*>(buf.data()), 16}}};
+        write_safetensors(p, entries, meta_vec);
+        const Safetensors st(p);
+        const auto& m = st.metadata();
+        require(m.size() == meta_vec.size(), "build_metadata must not emit duplicate keys");
+        require(m.at("tela.schema") == "1", "tela.schema must be 1");
+        require(m.at("tela.version") == TELA_VERSION, "tela.version must match TELA_VERSION");
+        require(m.at("tela.family") == "h3", "tela.family must be h3");
+        require(m.at("tela.role") == "dit", "tela.role must be dit");
+        require(m.at("tela.arch.blocks") == std::to_string(model::block_count), "tela.arch.blocks");
+        require(m.at("tela.arch.hidden") == std::to_string(model::hidden), "tela.arch.hidden");
+        require(m.at("tela.arch.heads") == std::to_string(model::heads), "tela.arch.heads");
+        require(m.at("tela.arch.head_dim") == std::to_string(model::head_dim), "tela.arch.head_dim");
+        require(m.at("tela.arch.ffn") == std::to_string(model::ffn), "tela.arch.ffn");
+        require(m.at("tela.arch.latent_channels") == std::to_string(model::latent_channels),
+                "tela.arch.latent_channels");
+        require(!m.contains("tela.quant.svd_rank"), "must not emit redundant tela.quant.svd_rank");
+        require(m.at("tela.quant.format") == m.at("format"), "format agrees");
+        require(m.at("tela.quant.hadamard") == m.at("hadamard"), "hadamard agrees");
+        require(m.at("tela.quant.self_contained") == (in.self_contained ? "true" : "false"),
+                "tela.quant.self_contained");
+        if (in.use_hess) {
+          require(m.at("av_lambda") == m.at("tela.quant.av_lambda"), "av_lambda agrees");
+          require(m.at("act_scales") == "hessian_av" && m.at("tela.quant.act_scales") == "hessian_av",
+                  "hessian act_scales agrees");
+        } else {
+          require(!m.contains("av_lambda") && !m.contains("tela.quant.av_lambda"), "av_lambda omitted without hess");
+        }
+        if (in.keep_int8_mask != 0) {
+          require(m.at("keep_int8_blocks") == m.at("tela.quant.keep_int8_blocks") &&
+                      m.at("keep_int8_blocks") == model::format_keep_int8_blocks(in.keep_int8_mask),
+                  "keep_int8_blocks agrees");
+        } else {
+          require(!m.contains("keep_int8_blocks") && !m.contains("tela.quant.keep_int8_blocks"),
+                  "keep_int8_blocks omitted when mask==0");
+        }
+        return m;
+      };
+
+      const std::uint64_t mask_a = model::parse_keep_int8_blocks("0,49");
+      for (bool self_c : {false, true}) {
+        for (bool use_h : {false, true}) {
+          for (bool diag : {false, true}) {
+            for (std::uint64_t km : {std::uint64_t(0), mask_a}) {
+              model::detail::QuantMetadataInput in{};
+              in.format = quant::Format::w4a4;
+              in.int4_opts = linear::int4::default_calibrate_options();
+              in.int4_opts.diag_gptq = diag;
+              in.int4_opts.gamma = diag ? 0.01f : 0.f;
+              in.int4_opts.clip_w = (!use_h && !diag) ? 0.92f : 0.f;
+              in.group_size = 256;
+              in.max_rank = 32;
+              in.use_hess = use_h;
+              in.av_lambda = 0.25f;
+              in.keep_int8_mask = km;
+              in.self_contained = self_c;
+              in.act_scales_path = use_h ? fs::path{} : fs::path("/tmp/h3-act-scales.safetensors");
+              const auto m = roundtrip(in);
+              require(m.at("format") == (self_c ? "tela_w4a4_v1" : "h3_svdquant_w4a4_v1"), "int4 format");
+              require(m.at("group_size") == m.at("tela.quant.group_size") && m.at("group_size") == "256",
+                      "int4 group_size agrees");
+              require(m.at("rank") == m.at("tela.quant.rank") && m.at("rank") == "32", "int4 rank agrees");
+              require(m.at("calibrator") == m.at("tela.quant.calibrator"), "int4 calibrator agrees");
+              require(m.at("clip_w") == m.at("tela.quant.clip_w"), "int4 clip_w agrees");
+              require(m.at("damping") == m.at("tela.quant.damping"), "int4 damping agrees");
+              require(m.at("diag_gptq") == m.at("tela.quant.diag_gptq"), "int4 diag_gptq agrees");
+              require(m.at("gamma") == m.at("tela.quant.gamma"), "int4 gamma agrees");
+              require(m.at("iters") == m.at("tela.quant.iters"), "int4 iters agrees");
+              require(m.at("smooth_alpha") == m.at("tela.quant.smooth_alpha"), "int4 smooth_alpha agrees");
+              require(m.at("smooth_stat") == m.at("tela.quant.smooth_stat"), "int4 smooth_stat agrees");
+              require(m.at("symmetric_7") == m.at("tela.quant.symmetric_7"), "int4 symmetric_7 agrees");
+              if (self_c) require(m.at("self_contained") == "true", "int4 legacy self_contained present when true");
+              else require(!m.contains("self_contained"), "int4 legacy self_contained omitted when false");
+              if (use_h) {
+                require(m.at("group_actorder") == "true" && m.at("tela.quant.group_actorder") == "true",
+                        "int4 group_actorder agrees");
+              } else {
+                require(!m.contains("group_actorder") && !m.contains("tela.quant.group_actorder"),
+                        "int4 group_actorder omitted without hess");
+                require(m.at("act_scales") == "h3-act-scales.safetensors" &&
+                            m.at("tela.quant.act_scales") == "h3-act-scales.safetensors",
+                        "int4 act_scales agrees");
+              }
+            }
+          }
+        }
+      }
+
+      const std::uint64_t mask_b = model::parse_keep_int8_blocks("1,31-33");
+      for (bool self_c : {false, true}) {
+        for (bool use_h : {false, true}) {
+          for (int had : {0, 16}) {
+            for (std::uint64_t km : {std::uint64_t(0), mask_b}) {
+              model::detail::QuantMetadataInput in{};
+              in.format = quant::Format::nvfp4;
+              in.max_rank = 32;
+              in.hadamard = had;
+              in.use_hess = use_h;
+              in.av_lambda = 0.35f;
+              in.keep_int8_mask = km;
+              in.cal_name = use_h ? "hessian_nvfp4_schur_r32_v2" : "awq_4over6_r32_v2";
+              in.self_contained = self_c;
+              in.act_scales_path = use_h ? fs::path{} : fs::path("/tmp/h3-act-scales.safetensors");
+              in.schema_tag = "nvfp4_v5|blk=16|";
+              const auto m = roundtrip(in);
+              require(m.at("format") == "nvfp4", "nvfp4 format");
+              require(m.at("self_contained") == m.at("tela.quant.self_contained"), "nvfp4 self_contained agrees");
+              require(m.at("block_size") == m.at("tela.quant.group_size") && m.at("block_size") == "16",
+                      "nvfp4 block_size == tela.quant.group_size");
+              require(m.at("scale_dtype") == m.at("tela.quant.scale_dtype") && m.at("scale_dtype") == "F8_E4M3",
+                      "nvfp4 scale_dtype agrees");
+              require(m.at("svd_rank") == m.at("tela.quant.rank") && m.at("svd_rank") == "32",
+                      "nvfp4 svd_rank == tela.quant.rank");
+              require(m.at("calibration") == m.at("tela.quant.calibrator") && m.at("calibration") == in.cal_name,
+                      "nvfp4 calibration == tela.quant.calibrator");
+              require(m.at("cache_tag") == m.at("tela.quant.cache_tag") && m.at("cache_tag") == in.schema_tag,
+                      "nvfp4 cache_tag agrees");
+              require(m.at("weight_scale_search") == m.at("tela.quant.weight_scale_search") &&
+                          m.at("weight_scale_search") == "awq_4over6",
+                      "nvfp4 weight_scale_search agrees");
+              require(m.at("act_scales") == m.at("tela.quant.act_scales"), "nvfp4 act_scales agrees");
+            }
+          }
+        }
+      }
     }
   });
 }
