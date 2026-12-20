@@ -32,13 +32,14 @@ Always read **both** your model's prompting guide (`models/<model>.md`) and its 
 
 ## Quick CLI overview
 
-Five subcommands:
+Six subcommands:
 
 - `tela render [flags]` — generate a still, video, batch (`--guides list.txt`), or storyboard (`--shots @board.json`).
 - `tela refmod --ref <path>[:size] ... -o <name|path>` — pre-encode references into reusable `.safetensors` latents.
 - `tela serve [--listen 127.0.0.1:8765] [--api-key <key> | --api-key-file <path>] [render-defaults]` — persistent HTTP/JSON server keeping weights and caches warm (when auth is enabled via flag or `TELA_API_KEY`, pass `-H "Authorization: Bearer <key>"` or `-H "x-api-key: <key>"` on `/v1/*` and `/free` requests).
 - `tela doctor [--json] [--device N] [--models dir]` — verify GPU arch, VRAM, host RAM, model roots, cache, and `ffmpeg`/`ffprobe`.
 - `tela quantize --in <ckpt> -o <out.safetensors> [--format int4|nvfp4] [flags]` — export quantized checkpoints.
+- `tela pull <recipe> [--models dir] [--quant <component>=<format>] [--yes] [--offline]` — fetch a recipe's weights into the write root (`tela pull --list` shows recipes, sizes, dests, and licenses). Variants may pin `rev` (default `main`), which selects `/resolve/<rev>/<path>` upstream.
 
 Universal `tela render` flags:
 
@@ -66,6 +67,8 @@ Universal `tela render` flags:
 ## Model roots & direct URL downloads
 
 Pass bare filenames, explicit paths, or direct HuggingFace (`https://huggingface.co/...`, `hf://<owner>/<repo>[@<rev>]/<path>`) and Civitai (`https://civitai.com/models/<id>[?modelVersionId=<vid>]`, `/api/download/models/<vid>`, `civitai.red`) URLs to any model flag (`--checkpoint`, `--lora`, `--upscaler`, `--video-vae`, `--text-encoder`, `--refmod`, `--controlnet`). URLs download once into `<models>/<folder>/<filename>` and hit the local cache thereafter; pass `--offline` or `TELA_OFFLINE=1` to forbid remote downloads (and `tela serve` never downloads on HTTP requests).
+
+Recipe stacks are the explicit path: `tela pull <recipe>` fetches what `presets/recipes.json` pins, and it runs only when you call it.
 
 Bare filenames resolve in order:
 

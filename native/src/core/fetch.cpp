@@ -73,27 +73,6 @@ std::string curl_quote(std::string_view s) {
   return out + "\"";
 }
 
-std::string build_curl_config(std::string_view url, ParsedUrl::Host host) {
-  std::string raw = host == ParsedUrl::Host::huggingface ? os::env_var("HF_TOKEN") : os::env_var("CIVITAI_TOKEN");
-  if (host == ParsedUrl::Host::huggingface && raw.empty()) raw = os::env_var("HUGGING_FACE_HUB_TOKEN");
-  const std::string_view tok = parse::trim(raw);
-  std::string cfg = "url = " + curl_quote(url) + "\n";
-  if (!tok.empty() && !has_ctrl(tok)) cfg += "header = " + curl_quote("Authorization: Bearer " + std::string(tok)) + "\n";
-  return cfg;
-}
-
-std::string hash_file_sha256(const fs::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) throw std::runtime_error("fetch: cannot read downloaded file " + parse::utf8_from_path(path));
-  std::vector<char> buf(std::size_t(1) << 20);
-  Sha256 sha;
-  while (in) {
-    in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-    if (const std::streamsize got = in.gcount(); got > 0) sha.update(buf.data(), static_cast<std::size_t>(got));
-  }
-  return sha.hex();
-}
-
 std::string query_civitai_json(std::string_view api_url) {
   const std::vector<std::string> args = {
       k_curl_bin, "-sSfL", "--proto", "=https", "--proto-redir", "=https", "-g",
@@ -167,6 +146,51 @@ ParsedUrl build_hf_url(std::string_view owner, std::string_view repo, std::strin
           sanitize_filename(url_decode(segs.back())), {}, std::move(hf_ref)};
 }
 
+}  // namespace
+
+bool is_https_url(std::string_view url) noexcept { return !parse_https_host(url).empty(); }
+
+std::string build_curl_config(std::string_view url, ParsedUrl::Host host) {
+  if (!is_https_url(url)) throw std::runtime_error("fetch: only https:// URLs can be downloaded, got '" + std::string(url) + "'");
+  std::string raw = host == ParsedUrl::Host::huggingface ? os::env_var("HF_TOKEN") : os::env_var("CIVITAI_TOKEN");
+  if (host == ParsedUrl::Host::huggingface && raw.empty()) raw = os::env_var("HUGGING_FACE_HUB_TOKEN");
+  const std::string_view tok = parse::trim(raw);
+  std::string cfg = "url = " + curl_quote(url) + "\n";
+  if (!tok.empty() && !has_ctrl(tok)) cfg += "header = " + curl_quote("Authorization: Bearer " + std::string(tok)) + "\n";
+  return cfg;
+}
+
+void download_to_part(std::string_view url, std::string_view display_url, ParsedUrl::Host host,
+                      const std::filesystem::path& part_path) {
+  const std::string cfg = build_curl_config(url, host);
+  auto run = [&](bool resume) {
+    std::vector<std::string> args = {
+        k_curl_bin, "-fSL", "--proto", "=https", "--proto-redir", "=https", "-g",
+        "--retry", "3", "--retry-delay", "2", "--connect-timeout", "15", "--progress-bar", "-K", "-",
+        "-o", parse::utf8_from_path(part_path),
+    };
+    if (resume) args.insert(args.begin() + 2, {"-C", "-"});
+    return os::run_subprocess_stdin(args, cfg.data(), cfg.size());
+  };
+  std::error_code ec;
+  const bool had_part = fs::exists(part_path, ec) && !ec;
+  int code = run(true);
+  if ((code == 22 || code == 33) && had_part) { fs::remove(part_path, ec); code = run(false); }
+  if (code != 0)
+    throw std::runtime_error("fetch: download failed (curl exit " + std::to_string(code) + ") for " + std::string(display_url));
+}
+
+std::string sha256_file(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) throw std::runtime_error("fetch: cannot read downloaded file " + parse::utf8_from_path(path));
+  std::vector<char> buf(std::size_t(1) << 20);
+  Sha256 sha;
+  while (in) {
+    in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+    if (const std::streamsize got = in.gcount(); got > 0) sha.update(buf.data(), static_cast<std::size_t>(got));
+  }
+  if (in.bad()) throw std::runtime_error("fetch: read error on " + parse::utf8_from_path(path));
+  return sha.hex();
 }
 
 bool is_url(std::string_view spec) noexcept {
@@ -370,7 +394,7 @@ fs::path resolve_url(std::string_view url, std::string_view folder, std::span<co
     throw std::runtime_error("fetch: download cancelled for " + std::string(url));
   verify_downloaded_file(part_path, filename);
   if (!sha256_hex.empty()) {
-    if (const std::string got = hash_file_sha256(part_path); got != sha256_hex) {
+    if (const std::string got = sha256_file(part_path); got != sha256_hex) {
       std::error_code ec;
       fs::remove(part_path, ec);
       throw std::runtime_error("fetch: SHA256 mismatch for " + filename + " (expected " + sha256_hex + ", got " + got + ")");

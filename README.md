@@ -755,6 +755,8 @@ huggingface-cli download ostris/ostris_h3_image_vae \
   --local-dir "$TELA_MODELS/vae"
 ```
 
+Prefer one command? `tela pull --list` prints the recipes pinned in `presets/recipes.json` (upstream repo, dest, sha256, byte count, license) and `tela pull ref2va --yes` fetches that stack into `$TELA_MODELS`, gating every file on its LFS sha256 `.part`-then-atomic-rename; `--quant dit=w4a8` swaps a component's variant, `--offline` re-verifies installed weights without touching the network. A variant may pin `rev` (branch, tag or commit, default `main`), and the download then comes from `/resolve/<rev>/<path>`.
+
 ### 3. Run via CLI or OpenAI-Compatible Server
 
 > **Prompting tip:** For `Ref2VA` swaps and multi-reference videos, read the official MiniMax-H3 [Ref2VA guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md) and [Base video guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md), and pass six-section prompts via `--prompt @prompt.txt`. Templates live in [`docs/cli.md#prompting-minimax-h3`](docs/cli.md#prompting-minimax-h3).

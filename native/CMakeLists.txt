@@ -563,6 +563,7 @@ endif()
 
 add_library(tela_cli_support STATIC
   apps/tela/render_spec.cpp
+  apps/tela/pull.cpp
   apps/tela/serve/jobs.cpp
   apps/tela/serve/routes.cpp
   apps/tela/serve/http.cpp
@@ -737,6 +738,7 @@ if(TELA_TESTS)
   tela_add_test(cpu model_blob_store tests/cpu/model_blob_store.cpp tela_common tela_h3_pipeline)
   tela_add_test(cpu model_controlnet tests/cpu/model_controlnet.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_dial tests/cpu/model_dial.cpp tela_h3_dit tela_cli_support)
+  tela_add_test(cpu cli_pull tests/cpu/cli_pull.cpp tela_cli_support)
   tela_add_test(cpu model_modulation tests/cpu/model_modulation.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_nvfp4_cache tests/cpu/model_nvfp4_cache.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_pdd tests/cpu/model_pdd.cpp tela_h3_dit tela_engine tela_qwen3vl)

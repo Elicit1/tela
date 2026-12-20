@@ -42,6 +42,12 @@ struct ScopedOffline {
 
 std::string sanitize_filename(std::string_view raw);
 ParsedUrl parse_url(std::string_view raw_url);
+
+bool is_https_url(std::string_view url) noexcept;
+std::string build_curl_config(std::string_view url, ParsedUrl::Host host);
+void download_to_part(std::string_view url, std::string_view display_url, ParsedUrl::Host host,
+                      const std::filesystem::path& part_path);
+std::string sha256_file(const std::filesystem::path& path);
 CivitaiAsset select_civitai_asset(std::string_view json_body, std::string_view version_id);
 void verify_downloaded_file(const std::filesystem::path& path, std::string_view filename);
 std::filesystem::path resolve_url(std::string_view url, std::string_view folder,

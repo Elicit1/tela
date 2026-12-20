@@ -192,6 +192,19 @@ huggingface-cli download ideogram-ai/Ideogram-4.6-dev-Comfy \
 tela doctor
 ```
 
+### One-command fetch (`tela pull`)
+
+`presets/recipes.json` pins each weight file to its upstream Hugging Face repo, the `dest` under the models root, the LFS sha256, and the byte count, so `tela` can fetch and verify a stack without `huggingface-cli`:
+
+```bash
+tela pull --list                                            # recipes, components, formats, sizes, dests, licenses
+tela pull ref2va --yes                                      # DiT + Qwen3-VL 32B + Video VAE + Audio VAE (51.53 GB)
+tela pull ref2va --quant dit=w4a8 --quant text=w4a8 --yes   # 4-bit variants, smaller VRAM/RAM footprint
+tela pull ref2va --offline                                  # verify installed files against sha256, no network
+```
+
+A download lands at `<dest>.part` and only becomes `<dest>` once the sha256 and the byte count both match (atomic rename); a mismatch removes the partial file and prints expected vs. actual. Recipe variant names match the values `render --quant` accepts, so `text=w4a8` fetches the pre-quantized 14.73 GB encoder that `render --quant text=w4a8` loads, with no on-the-fly repack. `--models <dir>` overrides the write root (default `$TELA_MODELS`, else `~/.tela/models`) and `dest` can never escape it; `--yes` skips the confirmation prompt and is required when stdin is not a TTY. `HF_ENDPOINT` (for example `https://hf-mirror.com`) and `HF_TOKEN` cover mirrors and gated repos; `TELA_RECIPES` points at a different recipes file. `ref2va` ships today; the `huggingface-cli` commands above stay the complete manual list.
+
 ---
 
 ## Prompting MiniMax-H3
@@ -991,6 +1004,7 @@ curl -s http://127.0.0.1:8765/v1/models -H "x-api-key: s3cret"
 - `tela serve [--listen host:port | --port <1..65535>] [--api-key <key> | --api-key-file <path>] [flags]`: Persistent HTTP/JSON server keeping weights and Qwen KV prefix cache warm.
 - `tela doctor [--json]`: Inspect GPU, `sm_arch`, 6 to 24 GB residency plan, model paths, cache, and `ffmpeg`.
 - `tela quantize --in <int8.safetensors> [--format int4|nvfp4] [--act-scales <path>] [--hessians <dir>] [--hadamard none|16] [--av-lambda <float>] [--keep-int8-blocks <csv>] [--lora <spec>] -o <out.safetensors>`: Bake a self-contained INT4 or Blackwell NVFP4 checkpoint natively in C++ and CUDA. Without `--hessians`, INT4 runs Tikhonov-damped HSVD, 10-point clip search, and Diagonal Hadamard-256 GPTQ, while NVFP4 runs SmoothQuant, AWQ, coupled `T=2` rank-32 SVDQuant, and post-SVD weighted scale search. With `--hessians <dir>`, both formats run native Full-Hessian GPU FP64 Cholesky and Group-ActOrder GPTQ (with modality-balanced `--av-lambda` weighting and optional per-block ConvRot-256 INT8 retention via `--keep-int8-blocks`). Bundled `h3-act-scales.safetensors` and `h3-image-act-scales.safetensors` are selected automatically by checkpoint modality.
+- `tela pull <recipe> [--models <dir>] [--quant <component>=<format> ...] [--yes] [--offline]`: Fetch a recipe from `presets/recipes.json` into the write root, resuming `.part` files and gating each file on its upstream LFS sha256 and byte count before the atomic rename. `tela pull --list` prints recipes, components, formats, sizes, dests, and licenses; `--offline` only re-verifies what is installed.
 
 ---
 

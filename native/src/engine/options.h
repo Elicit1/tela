@@ -169,6 +169,7 @@ const OptionDef* find_option(std::string_view normalized_key, const Family* fami
 const OptionDef* find_option_by_role(OptionRole role, const Family* family = nullptr) noexcept;
 bool is_engine_option_key(std::string_view normalized_key) noexcept;
 std::filesystem::path find_preset(std::string_view name, const std::filesystem::path& exe_dir = {});
+std::filesystem::path find_data_file(std::string_view name, const std::filesystem::path& exe_dir = {});
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir = {});
 std::vector<std::string> list_presets(const std::filesystem::path& exe_dir = {});
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts);
