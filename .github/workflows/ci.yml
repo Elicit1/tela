@@ -31,7 +31,7 @@ jobs:
           changed=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD)
           echo "Changed files:"
           echo "$changed"
-          if echo "$changed" | grep -qE '^(native/|scripts/|\.github/workflows/ci\.yml$)'; then
+          if echo "$changed" | grep -qE '^(native/|scripts/|\.github/workflows/(ci|release)\.yml$)'; then
             echo "native=true" >> "$GITHUB_OUTPUT"
           else
             echo "native=false" >> "$GITHUB_OUTPUT"
@@ -47,33 +47,36 @@ jobs:
         run: python3 scripts/premerge_gate.py --step lint
 
   linux-cpu-tests:
-    name: Linux CPU Tests (GCC 13 · sm_86;89;120 Release + Spills)
+    name: Linux CPU Tests (GCC 13 · CUDA 13.4 · sm_86;89;120 Release + Spills)
     needs: changes
     if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 45
+    env:
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_BASEDIR: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux toolchain (g++-13, Ninja, ccache 4.10.2, CUDA 12.8, ffmpeg)
+      - name: Install Linux toolchain (g++-13, Ninja, ccache 4.10.2, CUDA 13.4, ffmpeg)
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y software-properties-common ninja-build curl ca-certificates gnupg xz-utils ffmpeg make patch bzip2
           sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
           curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
           sudo dpkg -i /tmp/cuda-keyring.deb
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
               sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
+                ninja-build ffmpeg make patch bzip2 xz-utils \
                 g++-13 gcc-13 \
-                cuda-nvcc-12-8 \
-                cuda-cuobjdump-12-8 \
-                cuda-nvdisasm-12-8 \
-                cuda-cudart-dev-12-8 \
-                libcublas-dev-12-8 \
-                cuda-nvml-dev-12-8 && break
+                cuda-nvcc-13-4 \
+                cuda-cuobjdump-13-4 \
+                cuda-nvdisasm-13-4 \
+                cuda-cudart-dev-13-4 \
+                libcublas-dev-13-4 \
+                cuda-nvml-dev-13-4 && break
             if [[ "${attempt}" -eq 5 ]]; then
               echo "apt failed after 5 attempts" >&2
               exit 1
@@ -86,20 +89,19 @@ jobs:
           sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
           command -v g++-13 >/dev/null
           ccache --version
-          /usr/local/cuda-12.8/bin/nvcc --version
-          /usr/local/cuda-12.8/bin/cuobjdump --version
-          /usr/local/cuda-12.8/bin/nvdisasm --version
-          echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
+          /usr/local/cuda-13.4/bin/nvcc --version
+          /usr/local/cuda-13.4/bin/cuobjdump --version
+          /usr/local/cuda-13.4/bin/nvdisasm --version
+          echo "/usr/local/cuda-13.4/bin" >> "$GITHUB_PATH"
           echo "CC=gcc-13" >> "$GITHUB_ENV"
           echo "CXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
-          echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
-          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime,locale" >> "$GITHUB_ENV"
+          echo "CUDACXX=/usr/local/cuda-13.4/bin/nvcc" >> "$GITHUB_ENV"
 
       - name: Restore ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: linux-release-sm86-89-120
+          key: release-linux-x86_64-cu134-sm86-89-120
           max-size: 4G
 
       - name: Cache CodecOPSD codec gazer (patched FFmpeg 5.1)
@@ -139,17 +141,18 @@ jobs:
           grep -q '_120a\.cu' build-all/compile_commands.json
           rm -rf build-all
 
-      - name: Build
+      - name: Build shipped binaries, shared libraries, and CPU tests
         shell: bash
         run: |
           set -euo pipefail
-          cmake --build build --parallel
+          mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | awk '/#[0-9]+:/{print "test_" $3}')
+          cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench "${cpu_targets[@]}"
 
-      - name: Static SASS register spill audit (CUDA 12.8)
+      - name: Static SASS register spill audit (CUDA 13.4)
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/check_spills.py build --strict-hot --baseline scripts/spills_baseline.json --json build/spills.json
+          python3 scripts/check_spills.py build --strict-hot --baseline scripts/spills_baseline_cu134.json --json build/spills.json
 
       - name: Run CPU tests (zero skips allowed, codec_gazer required)
         shell: bash
@@ -165,20 +168,23 @@ jobs:
     if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_BASEDIR: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux toolchain (clang-18, g++-13 host for NVCC, Ninja, ccache, CUDA 12.8, ffmpeg)
+      - name: Install Linux toolchain (clang-18, g++-13 host for NVCC, Ninja, ccache 4.10.2, CUDA 12.8, ffmpeg)
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y ninja-build ccache curl ca-certificates gnupg ffmpeg make patch bzip2
           curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
           sudo dpkg -i /tmp/cuda-keyring.deb
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
               sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
+                ninja-build ffmpeg make patch bzip2 xz-utils \
                 clang-18 g++-13 gcc-13 libstdc++-14-dev \
                 cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8 && break
             if [[ "${attempt}" -eq 5 ]]; then
@@ -188,6 +194,10 @@ jobs:
             echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
             sleep 15
           done
+          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
+          tar -xf /tmp/ccache.tar.xz -C /tmp
+          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
+          ccache --version
           clang++-18 --version
           g++-13 --version
           /usr/local/cuda-12.8/bin/nvcc --version
@@ -196,13 +206,12 @@ jobs:
           echo "CXX=clang++-18" >> "$GITHUB_ENV"
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
-          echo "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime" >> "$GITHUB_ENV"
 
       - name: Restore ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
           key: linux-asan-clang18-sm86
-          max-size: 2G
+          max-size: 4G
 
       - name: Cache CodecOPSD codec gazer (patched FFmpeg 5.1)
         id: cache-codec-gazer
@@ -256,40 +265,50 @@ jobs:
     name: Linux CPU Tests (GCC 13 · TSan + 5x MT Stress)
     needs: changes
     if: needs.changes.outputs.native == 'true'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_BASEDIR: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux toolchain (g++-13, Ninja, ccache, CUDA 12.8, ffmpeg)
+      - name: Install Linux toolchain (g++-13, Ninja, ccache 4.10.2, CUDA 12.8, ffmpeg)
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y software-properties-common ninja-build ccache curl ca-certificates gnupg ffmpeg
-          sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
-          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
+          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
           sudo dpkg -i /tmp/cuda-keyring.deb
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
               sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
+                ninja-build ffmpeg xz-utils \
                 g++-13 gcc-13 cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8 && break
-            echo "apt attempt ${attempt} failed (Launchpad 503?), retrying in 15s..." >&2
+            if [[ "${attempt}" -eq 5 ]]; then
+              echo "apt failed after 5 attempts" >&2
+              exit 1
+            fi
+            echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
             sleep 15
           done
+          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
+          tar -xf /tmp/ccache.tar.xz -C /tmp
+          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
           command -v g++-13 >/dev/null
+          ccache --version
+          /usr/local/cuda-12.8/bin/nvcc --version
           echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
           echo "CC=gcc-13" >> "$GITHUB_ENV"
           echo "CXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
-          echo "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime" >> "$GITHUB_ENV"
 
       - name: Restore ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: linux-tsan-sm86
-          max-size: 2G
+          key: linux-tsan-u24-sm86
+          max-size: 4G
 
       - name: Configure CMake (TSan on C/C++ host code)
         shell: bash
@@ -322,32 +341,38 @@ jobs:
           python3 scripts/premerge_gate.py --step ctest-mt --build build --repeat 5
 
   windows-cpu-tests:
-    name: Windows CPU Tests (MSVC + sm_86/sm_120 Release + DLLs)
+    name: Windows CPU Tests (MSVC · CUDA 13.4 · sm_86;89;120 Release + DLLs)
     needs: changes
     if: needs.changes.outputs.native == 'true'
     runs-on: windows-2022
     timeout-minutes: 60
+    env:
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_BASEDIR: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Windows CUDA 12.8 Toolkit
+      - name: Install Windows CUDA 13.4 Toolkit
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $installer = "$env:RUNNER_TEMP\cuda_cu128_windows_network.exe"
-          curl.exe -fsSL "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe" -o $installer
-          $p = Start-Process -FilePath $installer -ArgumentList "-s nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8 nvml_dev_12.8" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "CUDA 12.8 installer failed with exit code $($p.ExitCode)" }
-          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          $installer = "$env:RUNNER_TEMP\cuda_cu134_windows_network.exe"
+          curl.exe -fsSL "https://developer.download.nvidia.com/compute/cuda/13.4.3/network_installers/cuda_13.4.3_windows_x86_64_network.exe" -o $installer
+          $p = Start-Process -FilePath $installer -ArgumentList "-s nvcc_13.4 crt_13.4 nvvm_13.4 cudart_13.4 cublas_13.4 cublas_dev_13.4 nvml_dev_13.4" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA 13.4 installer failed with exit code $($p.ExitCode)" }
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
           if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) { throw "nvcc.exe not found at $cudaPath\bin\nvcc.exe" }
-          foreach ($dll in @("cudart64_12.dll", "cublasLt64_12.dll")) {
-            if (-not (Test-Path "$cudaPath\bin\$dll")) { throw "Expected CUDA runtime DLL not found at $cudaPath\bin\$dll" }
+          $dllDir = "$cudaPath\bin\x64"
+          foreach ($dll in @("cudart64_13.dll", "cublasLt64_13.dll")) {
+            if (-not (Test-Path "$dllDir\$dll")) { throw "Expected CUDA runtime DLL not found at $dllDir\$dll" }
           }
           & "$cudaPath\bin\nvcc.exe" --version
           "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "CUDA_PATH_V12_8=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_PATH_V13_4=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "CUDACXX=$cudaPath\bin\nvcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "$dllDir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Install ffmpeg (for media, serve RGBA mask, and sampler tests)
         shell: pwsh
@@ -396,18 +421,16 @@ jobs:
       - name: Restore ccache (Windows)
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: windows-release-sm86-120
+          key: release-windows-x86_64-cu134-sm86-89-120
           max-size: 4G
 
-      - name: Configure CMake (MSVC + sm_86/sm_120 Release + Werror)
+      - name: Configure CMake (MSVC · CUDA 13.4 · sm_86;89;120 Release + Werror)
         shell: bash
-        env:
-          CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
         run: |
           set -euo pipefail
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_ARCHITECTURES="86;120" \
+            -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
             -DCMAKE_C_COMPILER=cl \
             -DCMAKE_CXX_COMPILER=cl \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
@@ -420,14 +443,12 @@ jobs:
 
       - name: Build DLLs, CLI apps, and CPU test targets
         shell: bash
-        env:
-          CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
         run: |
           set -euo pipefail
           mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | tr -d '\r' | awk '/#[0-9]+:/{print "test_" $3}')
           cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench "${cpu_targets[@]}"
 
-      - name: Run CPU tests (zero skips allowed, codec gazer required)
+      - name: Run CPU tests + driverless doctor smoke (zero skips allowed, codec gazer required)
         shell: bash
         env:
           H3_REQUIRE_CODEC_GAZER: "1"
@@ -435,3 +456,9 @@ jobs:
           set -euo pipefail
           PY=$(command -v python3 || command -v python)
           "$PY" scripts/premerge_gate.py --step ctest-cpu --build build
+          cg_bin="$(cygpath -u "$RUNNER_TEMP")/codec_gazer/bin"
+          doctor_json="$(PATH="${cg_bin}:$PATH" ./build/tela.exe doctor --json 2>/dev/null || true)"
+          echo "$doctor_json"
+          grep -q '"codec_gazer": true' <<< "$doctor_json"
+          grep -q '"cuda_toolkit": "13.4"' <<< "$doctor_json"
+          grep -q '"l2_hints": true' <<< "$doctor_json"

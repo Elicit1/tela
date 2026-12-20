@@ -69,7 +69,7 @@ void test_kappa() {
 
 void test_dct() {
   std::mt19937_64 rng(11);
-  for (const auto [h, w] : {std::pair{32, 32}, std::pair{30, 54}, std::pair{46, 80}}) {
+  for (const auto& [h, w] : {std::pair{32, 32}, std::pair{30, 54}, std::pair{46, 80}}) {
     const std::size_t count = std::size_t(h) * w * 3;
     const std::vector<float> x = gaussian(rng, count);
     std::vector<float> freq(count), back(count);
@@ -270,7 +270,7 @@ std::vector<std::pair<int, int>> trajectory(const model::Request& request) {
 void test_trajectories() {
   const std::vector<float> lcm6 = {1.0f, 0.9730f, 0.9231f, 0.8000f, 0.5714f, 0.3333f, 0.0f};
   const std::vector<float> pi4 = {1.0f, 0.9545f, 0.8750f, 0.7000f, 0.0f};
-  for (const auto [full_h, full_w] : {std::pair{46, 80}, std::pair{54, 70}, std::pair{72, 128}, std::pair{222, 296}}) {
+  for (const auto& [full_h, full_w] : {std::pair{46, 80}, std::pair{54, 70}, std::pair{72, 128}, std::pair{222, 296}}) {
     const std::string tag = std::to_string(full_h) + "x" + std::to_string(full_w);
     const auto start = size_for_side(int(std::lround(0.65 * std::min(full_h, full_w))), full_h, full_w);
     const auto lcm = trajectory(online_request(Sampler::lcm, lcm6, full_h, full_w, 4));
@@ -288,7 +288,7 @@ void test_trajectories() {
 
   std::vector<float> ramp(31);
   for (std::size_t i = 0; i < ramp.size(); ++i) ramp[i] = 1.f - float(i) / 30.f;
-  for (const auto [full_h, full_w, frames, min_scale] : {std::tuple{222, 296, 1, 0.25f}, std::tuple{222, 296, 1, 0.f}, std::tuple{72, 128, 4, 0.f},
+  for (const auto& [full_h, full_w, frames, min_scale] : {std::tuple{222, 296, 1, 0.25f}, std::tuple{222, 296, 1, 0.f}, std::tuple{72, 128, 4, 0.f},
                                                          std::tuple{46, 80, 4, 0.4f}}) {
     model::Request request = online_request(Sampler::euler, ramp, full_h, full_w, frames);
     request.spectral.min_scale = min_scale;
@@ -779,7 +779,7 @@ void test_pack_target_grid_cond_resize() {
       {84, 46, 54, 30, "portrait_468"},
       {46, 80, 30, 52, "landscape"},
   };
-  for (const auto [full_h, full_w, coarse_h, coarse_w, tag] : geometries) {
+  for (const auto& [full_h, full_w, coarse_h, coarse_w, tag] : geometries) {
     const int frames = 22;
     tela_inputs in{};
     in.height = full_h * model::latent_pixels;
@@ -1152,7 +1152,7 @@ void test_spark_cold_workspace_layout() {
       {23171, 22464, 6},
       {65536, 65024, 24},
   };
-  for (const auto [rows, sparse_rows, heads] : shapes) {
+  for (const auto& [rows, sparse_rows, heads] : shapes) {
     const spark::Dims dims = spark::make_dims(rows, rows, heads, sparse_rows, 0.2f);
     const spark::Buffers b0 = spark::carve(nullptr, dims);
     const std::size_t rb_b = sparse_rows >= k_spark_min_sparse_rows ? tela::round_up(reblock_bytes(sparse_rows, heads), 256) : 0;

@@ -171,10 +171,10 @@ void test_safetensors_e2e() {
   struct Proj { const char* name; int r, c; double scale; bool pre; };
   for (int l = 0; l < 2; ++l) {
     const std::string p = "model.layers." + std::to_string(l) + ".";
-    for (const auto [suf, dim] : std::initializer_list<std::pair<const char*, int>>{
+    for (const auto& [suf, dim] : std::initializer_list<std::pair<const char*, int>>{
              {"input_layernorm.weight", 256}, {"post_attention_layernorm.weight", 256}, {"self_attn.q_norm.weight", 128}, {"self_attn.k_norm.weight", 128}})
       for (auto* v : {&nv_v, &bf_v}) push(*v, p + suf, Dtype::bf16, {dim}, ones.data(), sz(dim) * 2);
-    for (const Proj pr : std::initializer_list<Proj>{
+    for (const Proj& pr : std::initializer_list<Proj>{
              {"self_attn.q_proj", 512, 256, 0.30, false}, {"self_attn.k_proj", 256, 256, 0.11, false},
              {"self_attn.v_proj", 256, 256, 0.21, false}, {"self_attn.o_proj", 256, 512, 0.16, true},
              {"mlp.gate_proj", 512, 256, 0.28, false},    {"mlp.up_proj", 512, 256, 0.09, false},
