@@ -35,7 +35,6 @@ DIT_PREFIXES = ("native/src/models/common/", "native/src/nn/")
 LAYER_BOUNDARY_DIRS = ("native/src/kernels/", "native/src/nn/")
 MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {}
 PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST: dict[str, int] = {
-    "native/src/kernels/attn/fp4_dense_120a.cu": 2,
     "native/src/kernels/linear/nvfp4_quant_120a.cu": 8,
     "native/src/lora/branch.cu": 2,
 }

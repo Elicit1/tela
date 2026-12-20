@@ -743,7 +743,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
         float t[8][4];
         scores_nvfp4(base + slot * S::stage, ks4, qa, sfa, lane, t);
 
-        const float k_s2 = __ldg(ks2_h + tile_idx);
+        const float k_s2 = ks2_h[tile_idx];
         float q_eff[2] = {qs[0] * k_s2, qs[1] * k_s2};
         if (j == 0 && tail_rem < tile) {
 #pragma unroll
@@ -789,7 +789,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
         float t[8][4];
         scores_nvfp4(base + slot * S::stage, ks4, qa, sfa, lane, t);
 
-        const float k_s2 = __ldg(ks2_h + tile_idx);
+        const float k_s2 = ks2_h[tile_idx];
         float q_eff[2] = {qs[0] * k_s2, qs[1] * k_s2};
         if (j == 0 && tail_rem < tile) {
 #pragma unroll
