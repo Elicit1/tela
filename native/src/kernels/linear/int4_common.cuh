@@ -845,8 +845,7 @@ __device__ __forceinline__ void unpack_store_16(std::uint32_t w0, std::uint32_t 
   *reinterpret_cast<uint4*>(dst) = u;
 }
 
-__device__ __forceinline__ void map_cta(int cta_tile_id, int m_tiles, int n_tiles, bool small_l2, int& tm, int& tn) {
-  const int grp_n = small_l2 ? 4 : 8;
+__device__ __forceinline__ void map_cta_group(int cta_tile_id, int m_tiles, int n_tiles, int grp_n, int& tm, int& tn) {
   const int group_ctas = grp_n * m_tiles;
   const int gid = cta_tile_id / group_ctas;
   const int first_n = gid * grp_n;
@@ -855,6 +854,10 @@ __device__ __forceinline__ void map_cta(int cta_tile_id, int m_tiles, int n_tile
   tn = first_n + (in % gn);
   tm = in / gn;
   if (gid & 1) tm = m_tiles - 1 - tm;
+}
+
+__device__ __forceinline__ void map_cta(int cta_tile_id, int m_tiles, int n_tiles, bool small_l2, int& tm, int& tn) {
+  map_cta_group(cta_tile_id, m_tiles, n_tiles, small_l2 ? 4 : 8, tm, tn);
 }
 
 template <bool IsDualSwiGLU>
@@ -1163,7 +1166,20 @@ __device__ __forceinline__ void issue_bf16_stage_r32(std::uint8_t* stage_base, c
   cp_async_commit();
 }
 
-template <bool IsDualSwiGLU>
+template <bool ConsumerSync256 = true>
+__device__ __forceinline__ void sync_consumers_256() {
+  if constexpr (ConsumerSync256) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    asm volatile("bar.sync 1, 256;\n" ::: "memory");
+#else
+    __trap();
+#endif
+  } else {
+    __syncthreads();
+  }
+}
+
+template <bool IsDualSwiGLU, bool ConsumerSync256 = false>
 __device__ __forceinline__ void add_svd_r32(std::uint8_t* smem_raw, const __nv_bfloat16* lora_t,
                                             const __nv_bfloat16* lora_up, int M, int N, int bm, int bn,
                                             float (&acc)[4][8][4]) {
@@ -1172,12 +1188,12 @@ __device__ __forceinline__ void add_svd_r32(std::uint8_t* smem_raw, const __nv_b
   const int wm = warp >> 2, wn = warp & 3;
   issue_bf16_stage_r32<IsDualSwiGLU>(smem_raw, lora_t, lora_up, M, N, 32, 0, bm, bn, tid);
   cp_async_wait<0>();
-  __syncthreads();
+  sync_consumers_256<ConsumerSync256>();
   mma_bf16_stage_r32<IsDualSwiGLU>(smem_raw, wm, wn, lane, acc);
-  __syncthreads();
+  sync_consumers_256<ConsumerSync256>();
 }
 
-template <bool IsDualSwiGLU, bool DoubleBuf = true>
+template <bool IsDualSwiGLU, bool DoubleBuf = true, bool ConsumerSync256 = false>
 __device__ __forceinline__ void add_lowrank_bf16_inline(std::uint8_t* smem_raw, const __nv_bfloat16* mid,
                                                         const __nv_bfloat16* up, int M, int N, int R, int bm, int bn,
                                                         float (&acc)[4][8][4]) {
@@ -1199,9 +1215,9 @@ __device__ __forceinline__ void add_lowrank_bf16_inline(std::uint8_t* smem_raw, 
       } else {
         cp_async_wait<0>();
       }
-      __syncthreads();
+      sync_consumers_256<ConsumerSync256>();
       mma_bf16_stage_r32<IsDualSwiGLU>(smem_raw + st * kStageBytes, wm, wn, lane, acc);
-      __syncthreads();
+      sync_consumers_256<ConsumerSync256>();
       st ^= 1;
     }
   } else {
@@ -1209,9 +1225,9 @@ __device__ __forceinline__ void add_lowrank_bf16_inline(std::uint8_t* smem_raw, 
     for (int rk = 0; rk < R; rk += 32) {
       issue_bf16_stage_r32<IsDualSwiGLU>(smem_raw, mid, up, M, N, R, rk, bm, bn, tid);
       cp_async_wait<0>();
-      __syncthreads();
+      sync_consumers_256<ConsumerSync256>();
       mma_bf16_stage_r32<IsDualSwiGLU>(smem_raw, wm, wn, lane, acc);
-      __syncthreads();
+      sync_consumers_256<ConsumerSync256>();
     }
   }
 }
@@ -1258,7 +1274,7 @@ __device__ __forceinline__ void add_svd_and_branches_smem(std::uint8_t* smem_raw
 }
 
 // Inline with register-selected branch pointers; __noinline__ would spill 512 B acc[4][8][4] to local stack.
-template <bool IsDualSwiGLU, bool DoubleBuf = true>
+template <bool IsDualSwiGLU, bool DoubleBuf = true, bool ConsumerSync256 = false>
 __device__ __forceinline__ void add_branches_bf16(std::uint8_t* smem_raw,
                                                   const SwiGLUBranch (&branches)[kMaxSwiGLUBranches],
                                                   int branch_count, int M, int N, int bm, int bn,
@@ -1277,11 +1293,11 @@ __device__ __forceinline__ void add_branches_bf16(std::uint8_t* smem_raw,
                    : (bi == 1) ? branches[1].rank
                    : (bi == 2) ? branches[2].rank
                                : branches[3].rank;
-    add_lowrank_bf16_inline<IsDualSwiGLU, DoubleBuf>(smem_raw, mid, up, M, N, rank, bm, bn, acc);
+    add_lowrank_bf16_inline<IsDualSwiGLU, DoubleBuf, ConsumerSync256>(smem_raw, mid, up, M, N, rank, bm, bn, acc);
   }
 }
 
-template <bool IsDual, bool IsGate, bool HasBias, bool HalfEpi = false>
+template <bool IsDual, bool IsGate, bool HasBias, bool HalfEpi = false, bool ConsumerSync256 = false>
 __device__ __forceinline__ void store_epilogue_256(__nv_bfloat16* sC, const float (&acc)[4][8][4],
                                                    const __nv_bfloat16* bias, __nv_bfloat16* y, const Gate& gate,
                                                    int M, int N, int bm, int bn, int tid, int wm, int wn, int gid,
@@ -1290,7 +1306,7 @@ __device__ __forceinline__ void store_epilogue_256(__nv_bfloat16* sC, const floa
   if constexpr (IsDual) {
     constexpr int kLD = 136;
     store_swiglu_smem<kLD, false>(acc, sC, wm, wn, gid, t4);
-    __syncthreads();
+    sync_consumers_256<ConsumerSync256>();
 #pragma unroll
     for (int it = 0; it < 8; ++it) {
       const int idx = tid + it * kThreads, r = idx >> 4, c = (idx & 15) * 8;
@@ -1326,13 +1342,13 @@ __device__ __forceinline__ void store_epilogue_256(__nv_bfloat16* sC, const floa
 #pragma unroll
       for (int half = 0; half < 2; ++half) {
         if (wm == half) store_plain_smem<kLD, HasBias>(acc, bias, sC, 0, warp_n, wn, gid, t4, N);
-        __syncthreads();
+        sync_consumers_256<ConsumerSync256>();
         write_rows(half * 64, 8);
-        if (half == 0) __syncthreads();
+        if (half == 0) sync_consumers_256<ConsumerSync256>();
       }
     } else {
       store_plain_smem<kLD, HasBias>(acc, bias, sC, wm * 64, warp_n, wn, gid, t4, N);
-      __syncthreads();
+      sync_consumers_256<ConsumerSync256>();
       write_rows(0, 16);
     }
   }
