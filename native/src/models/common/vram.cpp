@@ -158,8 +158,7 @@ std::pair<int, std::size_t> fit_prefix(std::size_t avail, std::span<const std::s
 }
 
 std::size_t usable_bytes(int device, std::size_t owned_bytes, std::size_t cap_bytes, std::size_t fixed_bytes) {
-  static const bool has_driver = os::load_library(os::cuda_driver_library_name()) != nullptr;
-  if (!has_driver) throw std::runtime_error("vram::usable_bytes: no CUDA driver");
+  if (!os::has_cuda_driver()) throw std::runtime_error("vram::usable_bytes: no CUDA driver");
   gpu::DeviceGuard scope(device);
   std::size_t free_bytes = 0, total_bytes = 0;
   CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
@@ -181,8 +180,7 @@ std::size_t usable_bytes_or_fallback(int device, std::size_t owned_bytes, std::s
 }
 
 std::size_t self_used_bytes(int device) noexcept {
-  static const bool has_driver = os::load_library(os::cuda_driver_library_name()) != nullptr;
-  if (!has_driver) return 0;
+  if (!os::has_cuda_driver()) return 0;
   int dev = device;
   if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
     (void)cudaGetLastError();
@@ -199,8 +197,7 @@ std::size_t self_used_bytes(int device) noexcept {
 }
 
 bool is_unified_memory(int device) noexcept {
-  static const bool has_driver = os::load_library(os::cuda_driver_library_name()) != nullptr;
-  if (!has_driver) return false;
+  if (!os::has_cuda_driver()) return false;
   int dev = device;
   if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
     (void)cudaGetLastError();

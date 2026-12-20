@@ -308,6 +308,7 @@ class DirectWriter {
 };
 void atomic_replace(const std::filesystem::path& tmp, const std::filesystem::path& final_path, bool accept_existing_on_race = false);
 const char* cuda_driver_library_name() noexcept;
+bool has_cuda_driver() noexcept;
 void* load_nvml_library() noexcept;
 void* load_library(const char* name) noexcept;
 void* load_symbol(void* lib, const char* name) noexcept;

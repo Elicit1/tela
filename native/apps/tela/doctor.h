@@ -219,6 +219,14 @@ inline std::string l2_hints_off_reason(int cuda_toolkit_ver, const std::string& 
 }
 
 inline void probe_gpu_device(DoctorReport& r, int device) {
+  if (!os::has_cuda_driver()) {
+    r.cuda_ok = false;
+    r.kernel_image_ok = false;
+    r.kernel_image_error = "cudaErrorInsufficientDriver";
+    r.support_status = "cuda_error";
+    return;
+  }
+
   auto fail = [&](cudaError_t err) {
     (void)cudaGetLastError();
     const char* name = cudaGetErrorName(err);

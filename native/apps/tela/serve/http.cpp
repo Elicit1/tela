@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/fetch.h"
+#include "core/os.h"
 #include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
@@ -469,8 +470,10 @@ int serve(const ServeConfig& cfg) {
 
   cudaDeviceProp props{};
   std::string gpu_name = "CUDA GPU";
-  if (cudaGetDeviceProperties(&props, cfg.device) == cudaSuccess) gpu_name = parse::clean_gpu_name(props.name);
-  else (void)cudaGetLastError();
+  if (os::has_cuda_driver()) {
+    if (cudaGetDeviceProperties(&props, cfg.device) == cudaSuccess) gpu_name = parse::clean_gpu_name(props.name);
+    else (void)cudaGetLastError();
+  }
   std::mutex meta_mu;
   std::string active_model = "tela";
   engine::ModelSpec startup_spec{};

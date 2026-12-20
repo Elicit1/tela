@@ -783,6 +783,12 @@ const char* cuda_driver_library_name() noexcept {
 #endif
 }
 
+bool has_cuda_driver() noexcept {
+  // Win32 CUDA 13.4 cudart64_13 crashes on runtime queries when nvcuda.dll is absent.
+  static const bool present = load_library(cuda_driver_library_name()) != nullptr;
+  return present;
+}
+
 void* load_nvml_library() noexcept {
 #ifdef _WIN32
   if (HMODULE lib = LoadLibraryW(L"nvml.dll")) return static_cast<void*>(lib);

@@ -1,6 +1,7 @@
 #include "gpu/profile.h"
 
 #include "core/check.h"
+#include "core/os.h"
 #include "core/parse.h"
 
 #include <stdexcept>
@@ -45,6 +46,7 @@ std::string name(const Precision& p) {
 }
 
 Facts read(int device) {
+  if (!os::has_cuda_driver()) throw std::runtime_error("gpu::read: no CUDA driver");
   cudaDeviceProp props{};
   CUDA_CHECK(cudaGetDeviceProperties(&props, device));
   Facts facts;
@@ -62,12 +64,14 @@ Facts read(int device) {
 }
 
 std::string device_name(int device) {
+  if (!os::has_cuda_driver()) throw std::runtime_error("gpu::device_name: no CUDA driver");
   cudaDeviceProp props{};
   CUDA_CHECK(cudaGetDeviceProperties(&props, device));
   return parse::clean_gpu_name(props.name);
 }
 
 bool has_fp4_device(int device) noexcept {
+  if (!os::has_cuda_driver()) return false;
   cudaDeviceProp prop{};
   if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
     (void)cudaGetLastError();
