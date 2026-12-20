@@ -232,21 +232,21 @@ __device__ __forceinline__ std::uint32_t pack_sfa_p(std::uint8_t sf0_lo, std::ui
 }
 
 __device__ __forceinline__ void accumulate_pv_fp4(const std::uint32_t (&a)[4], std::uint32_t (&vb)[2][4],
-                                                  std::uint32_t v_base, std::uint32_t v_off0,
-                                                  const std::uint32_t* vsf, std::uint8_t sf0_lo, std::uint8_t sf0_hi,
-                                                  std::uint8_t sf1_lo, std::uint8_t sf1_hi, int lane,
-                                                  float (&o)[16][4]) {
+                                                  std::uint32_t v_base, std::uint32_t v_off0, const uint4* vsf4,
+                                                  std::uint8_t sf0_lo, std::uint8_t sf0_hi, std::uint8_t sf1_lo,
+                                                  std::uint8_t sf1_hi, int lane, float (&o)[16][4]) {
   const std::uint32_t sfa_p = pack_sfa_p(sf0_lo, sf0_hi, sf1_lo, sf1_hi, lane);
-
   const int sfb_l = sf_b_row(lane);
 #pragma unroll
-  for (int ni2 = 0; ni2 < 8; ++ni2) {
-    const int cur = ni2 & 1;
-    if (ni2 + 1 < 8) ptx::ldsm4(vb[cur ^ 1], v_base + v_off0 + std::uint32_t((ni2 + 1) * 16 * k_vt_row_bytes));
-    const std::uint32_t sfb0 = vsf[ni2 * 16 + sfb_l];
-    const std::uint32_t sfb1 = vsf[ni2 * 16 + 8 + sfb_l];
-    mma_nvfp4(o[2 * ni2], a, vb[cur][0], vb[cur][1], sfa_p, sfb0);
-    mma_nvfp4(o[2 * ni2 + 1], a, vb[cur][2], vb[cur][3], sfa_p, sfb1);
+  for (int pp = 0; pp < 4; ++pp) {
+    const uint4 sfb = vsf4[pp * 8 + sfb_l];
+    const int ni0 = 2 * pp, ni1 = ni0 + 1;
+    ptx::ldsm4(vb[1], v_base + v_off0 + std::uint32_t(ni1 * 16 * k_vt_row_bytes));
+    mma_nvfp4(o[2 * ni0], a, vb[0][0], vb[0][1], sfa_p, sfb.x);
+    mma_nvfp4(o[2 * ni0 + 1], a, vb[0][2], vb[0][3], sfa_p, sfb.y);
+    if (pp + 1 < 4) ptx::ldsm4(vb[0], v_base + v_off0 + std::uint32_t((ni1 + 1) * 16 * k_vt_row_bytes));
+    mma_nvfp4(o[2 * ni1], a, vb[1][0], vb[1][1], sfa_p, sfb.z);
+    mma_nvfp4(o[2 * ni1 + 1], a, vb[1][2], vb[1][3], sfa_p, sfb.w);
   }
 }
 
