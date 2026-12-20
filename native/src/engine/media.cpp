@@ -510,8 +510,9 @@ std::uint32_t read_be32(const std::uint8_t* p) noexcept {
   return (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) | (std::uint32_t(p[2]) << 8) | std::uint32_t(p[3]);
 }
 
-void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::path& path,
-                    std::string_view png_text_json = {}) {
+std::vector<std::uint8_t> encode_png_bytes(const std::uint8_t* rgb, int width, int height,
+                                           std::string_view png_text_json = {}) {
+  if (!rgb || width <= 0 || height <= 0) fail("encode_png: invalid RGB frame dimensions");
   const std::size_t raw_bytes = std::size_t(height) * (1 + std::size_t(width) * 3);
   const int hw = std::max(1, int(std::thread::hardware_concurrency()));
   const int stripes = raw_bytes >= (std::size_t(256) << 10) ? std::min({hw, 8, height}) : 1;
@@ -577,7 +578,12 @@ void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::pa
 
   static constexpr std::uint8_t k_iend[12] = {0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
   png.insert(png.end(), k_iend, k_iend + 12);
+  return png;
+}
 
+void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::path& path,
+                    std::string_view png_text_json = {}) {
+  const std::vector<std::uint8_t> png = encode_png_bytes(rgb, width, height, png_text_json);
   std::FILE* fp = os::open_file_write(path);
   const bool ok = fp != nullptr && std::fwrite(png.data(), 1, png.size(), fp) == png.size();
   const bool closed = fp == nullptr || std::fclose(fp) == 0;
@@ -900,6 +906,10 @@ void remux_video_with_audio(const fs::path& src_video, const float* pcm, int sam
   }
   os::atomic_replace(tmp_out, out_path);
   clean_out.active = false;
+}
+
+std::vector<std::uint8_t> encode_png(const std::uint8_t* rgb, int width, int height, std::string_view metadata_json) {
+  return encode_png_bytes(rgb, width, height, metadata_json);
 }
 
 void write_image(const tela_outputs& out, const fs::path& image, std::string_view metadata_json, int compression) {

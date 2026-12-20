@@ -363,14 +363,22 @@ TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::St
   if (!spec.active()) return p;
   p.active = true;
 
+  auto count_nfes = [](model::Sampler sampler, std::span<const float> knots, int stop_after = 0) {
+    if (stop_after > 0 && stop_after + 1 < int(knots.size())) knots = knots.first(std::size_t(stop_after + 1));
+    return knots.size() >= 2 ? model::nfe_count(sampler, knots) : 0;
+  };
+
   if (spec.mode == model::LatentUpscaleMode::upscale_only) {
     p.stage1_knots = opts.pack.knots;
+    p.stage1_steps = count_nfes(opts.pack.sampler, p.stage1_knots);
     return p;
   }
   if (spec.mode == model::LatentUpscaleMode::refine) {
     p.stage1_knots = opts.pack.knots;
     p.stage2_knots =
         engine::inpaint::denoise_sigmas(opts.pack.knots, spec.denoise, opts.pack.shift_video, spec.refine_steps);
+    p.stage1_steps = count_nfes(opts.pack.sampler, p.stage1_knots);
+    p.stage2_steps = count_nfes(spec.stage2_sampler.value_or(opts.pack.sampler), p.stage2_knots);
     p.split_sigma = p.stage2_knots.front();
     return p;
   }
@@ -378,6 +386,8 @@ TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::St
     const float sigma = spec.denoise > 0.f ? spec.denoise : 0.5f;
     p.stage1_knots = opts.pack.knots;
     p.stage2_knots = model::refvsr_sigma_schedule(sigma, spec.refvsr_steps(), opts.pack.shift_video);
+    p.stage1_steps = count_nfes(opts.pack.sampler, p.stage1_knots);
+    p.stage2_steps = count_nfes(spec.stage2_sampler.value_or(model::Sampler::euler), p.stage2_knots);
     p.split_sigma = sigma;
     return p;
   }
@@ -413,7 +423,16 @@ TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::St
     p.stage1_knots = full;
     p.stage2_knots.assign(full.begin() + s1, full.end());
   }
+  p.stage1_steps = count_nfes(opts.pack.sampler, p.stage1_knots, p.stage1_stop_after_step);
+  p.stage2_steps = count_nfes(spec.stage2_sampler.value_or(opts.pack.sampler), p.stage2_knots);
   return p;
+}
+
+std::vector<engine::ProgressBand> planned_two_stage_bands(const TwoStagePlan& plan, int stage1_windows) {
+  if (!plan.active || plan.skip_stage1_dit || plan.stage2_steps <= 0) return {{0, 1, 0.0, 1.0}};
+  const double w1 = double(std::max(1, plan.stage1_steps) * std::max(1, stage1_windows));
+  const double w2 = double(std::max(1, plan.stage2_steps) * std::max(1, plan.stage2_windows));
+  return engine::compute_progress_bands(std::array<double, 2>{w1, w2});
 }
 
 void check_two_stage_upfront(const model::Options& opts, const model::Model& model, RenderState& s) {
@@ -468,6 +487,7 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
   const plan::Settings attn2 = stage2_attention(opts, s.eff_attn);
   const engine::WindowPlan wplan2 = plan_h3_windows(opts, model, g2, s.refmod_blocks, attn2, steps2,
                                                     eff2.cfg_scale, !opts.dwd_adapter.empty());
+  s.two_stage.stage2_windows = wplan2.is_windowed() ? int(wplan2.windows.size()) : 1;
   engine::check_render_compat(
       g2, wplan2,
       {.has_dwd_adapter = !opts.dwd_adapter.empty(),

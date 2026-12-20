@@ -1415,6 +1415,97 @@ void test_unified_refine_modifiers_same_size_and_sampler() {
           "non-positive shift_video rejected");
 }
 
+void test_weighted_multistage_progress_bands_and_scope_guard() {
+  int idx = -1, cnt = -1;
+  double lo = -1.0, hi = -1.0;
+  require(tela_get_progress_pass(nullptr, &idx, &cnt, &lo, &hi) != 0, "tela_get_progress_pass(nullptr) fails");
+  require(std::string_view(tela_error(nullptr)).find("tela_get_progress_pass") != std::string_view::npos,
+          "tela_get_progress_pass(nullptr) populates tela_error");
+
+  tela_engine stub{};
+  require(tela_get_progress_pass(&stub, &idx, &cnt, &lo, &hi) == 0, "tela_get_progress_pass default ok");
+  require(idx == 0 && cnt == 1 && lo == 0.0 && hi == 1.0, "default pass band is [0, 1]");
+  require(tela_get_progress_pass(&stub, nullptr, nullptr, nullptr, nullptr) == 0, "optional out pointers may be NULL");
+
+  const auto eq_bands = engine::compute_progress_bands(std::array<double, 2>{4.0, 4.0});
+  require(eq_bands.size() == 2 && std::abs(eq_bands[0].end - 0.5) < 1e-9 && std::abs(eq_bands[1].start - 0.5) < 1e-9 &&
+              eq_bands[1].end == 1.0,
+          "symmetric 4+4 split -> 50/50 bands");
+
+  const auto asym_bands = engine::compute_progress_bands(std::array<double, 2>{17.0, 8.0});
+  require(asym_bands.size() == 2 && std::abs(asym_bands[0].end - (17.0 / 25.0)) < 1e-9 &&
+              std::abs(asym_bands[1].start - (17.0 / 25.0)) < 1e-9 && asym_bands[1].end == 1.0,
+          "asymmetric 17+8 split -> 68/32 weighted bands");
+
+  bool caught = false;
+  try {
+    engine::ScopedProgressBand outer(&stub.progress_bands, asym_bands[0]);
+    require(tela_get_progress_pass(&stub, &idx, &cnt, &lo, &hi) == 0, "read pass inside scope");
+    require(idx == 0 && cnt == 2 && std::abs(hi - 0.68) < 1e-9, "active pass matches band 0");
+    {
+      engine::ScopedProgressBand nested(&stub.progress_bands, engine::ProgressBand{1, 2, 0.5, 1.0});
+      require(tela_get_progress_pass(&stub, &idx, &cnt, &lo, &hi) == 0, "read nested pass");
+      require(std::abs(lo - 0.34) < 1e-9 && std::abs(hi - 0.68) < 1e-9, "nested subband composes linearly");
+      throw std::runtime_error("simulated cancellation");
+    }
+  } catch (const std::runtime_error&) {
+    caught = true;
+  }
+  require(caught, "simulated throw propagated");
+  require(tela_get_progress_pass(&stub, &idx, &cnt, &lo, &hi) == 0, "read pass after throw");
+  require(idx == 0 && cnt == 1 && lo == 0.0 && hi == 1.0, "RAII ScopedProgressBand resets pass state after throw");
+
+  model::StepHead plain_head{};
+  {
+    model::Options o;
+    o.pack.sampler = model::Sampler::euler;
+    o.steps = 25;
+    o.latent_upscaler = model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:17+8");
+    const auto plan = models::h3::plan_two_stage_schedule(o, plain_head);
+    const auto bands = models::h3::planned_two_stage_bands(plan, 1);
+    require(plan.stage1_steps == 17 && plan.stage2_steps == 8, "split 17+8 step counts");
+    require(bands.size() == 2 && std::abs(bands[0].end - (17.0 / 25.0)) < 1e-9 &&
+                std::abs(bands[1].start - (17.0 / 25.0)) < 1e-9 && bands[1].end == 1.0,
+            "planned_two_stage_bands(:17+8) weights 17:8");
+  }
+  {
+    model::Options o;
+    o.pack.sampler = model::Sampler::euler;
+    o.pack.knots = model::shifted_schedule(25, 6.0f);
+    o.latent_upscaler = model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:denoise=0.2");
+    const auto plan = models::h3::plan_two_stage_schedule(o, plain_head);
+    const auto bands = models::h3::planned_two_stage_bands(plan, 1);
+    require(plan.stage1_steps == 25 && plan.stage2_steps > 0 && plan.stage2_steps < 25, "refine denoise=0.2 steps");
+    const double expected_split = double(plan.stage1_steps) / double(plan.stage1_steps + plan.stage2_steps);
+    require(bands.size() == 2 && std::abs(bands[0].end - expected_split) < 1e-9 &&
+                std::abs(bands[1].start - expected_split) < 1e-9,
+            "planned_two_stage_bands(:denoise=0.2) weights by actual step counts");
+  }
+  {
+    model::Options o;
+    o.pack.sampler = model::Sampler::euler;
+    o.pack.knots = model::shifted_schedule(6, 12.0f);
+    o.latent_upscaler = model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:x2");
+    const auto plan = models::h3::plan_two_stage_schedule(o, plain_head);
+    const auto bands = models::h3::planned_two_stage_bands(plan, 1);
+    require(bands.size() == 1 && bands[0].start == 0.0 && bands[0].end == 1.0, "upscale_only keeps single [0,1] band");
+  }
+  {
+    model::Options o;
+    o.pack.sampler = model::Sampler::euler;
+    o.pack.knots = model::shifted_schedule(6, 12.0f);
+    o.latent_upscaler = model::parse_latent_upscaler_spec("latent-upscaler", "refvsr.safetensors:steps=2");
+    models::h3::resolve_latent_upscaler_mode(o.latent_upscaler, true, false);
+    auto plan = models::h3::plan_two_stage_schedule(o, plain_head);
+    const auto two_pass = models::h3::planned_two_stage_bands(plan, 1);
+    require(two_pass.size() == 2 && std::abs(two_pass[0].end - 0.75) < 1e-9, "refvsr 6+2 -> 75/25 bands");
+    plan.skip_stage1_dit = true;
+    const auto one_pass = models::h3::planned_two_stage_bands(plan, 1);
+    require(one_pass.size() == 1 && one_pass[0].start == 0.0 && one_pass[0].end == 1.0,
+            "refvsr + skip_stage1_dit keeps single [0,1] band");
+  }
+}
+
 }
 
 int main() {
@@ -1428,5 +1519,6 @@ int main() {
   test_refvsr_framing_and_ref_sizing();
   test_partial_audio_lock_matrix();
   test_unified_refine_modifiers_same_size_and_sampler();
+  test_weighted_multistage_progress_bands_and_scope_guard();
   return 0;
 }

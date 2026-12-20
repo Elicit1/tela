@@ -40,6 +40,8 @@ struct ServeConfig {
   std::size_t max_image_artifacts = k_max_image_artifacts;
   bool allow_local_paths = false;
   bool allow_legacy_render = false;
+  bool start_free = false;
+  int idle_unload_seconds = 0;
   std::vector<std::string> engine_options;
   engine::VideoEncodeOptions video_encode{};
 };
@@ -64,15 +66,45 @@ struct RenderResult {
 
 using ProgressFn = std::function<void(int)>;
 
+struct PreviewFrame {
+  std::shared_ptr<const std::string> png;
+  int step = 0;
+  int steps = 0;
+  int width = 0;
+  int height = 0;
+  std::uint64_t seq = 0;
+};
+
+using PreviewFn = std::function<void(PreviewFrame)>;
+
+class ServePreviewCapture;
+
+struct ProgressRelay {
+  const ProgressFn* on_progress = nullptr;
+  const tela_engine* engine = nullptr;
+  int last_pct = 0;
+  ServePreviewCapture* preview_capture = nullptr;
+
+  int map_event(const tela_progress_event& ev, const engine::ProgressBand& band) const noexcept;
+  void on_event(const tela_progress_event* ev);
+  static void callback(void* raw, const tela_progress_event* ev);
+};
+
+std::string validate_http_preview(std::string_view raw);
+
 struct RenderBackend {
   std::function<RenderResult(const RenderSpec&, const ProgressFn&)> render;
+  std::function<RenderResult(const RenderSpec&, const ProgressFn&, const PreviewFn&)> render_with_preview;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> free_vram;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> vram_mb;
+  std::function<bool()> is_vram_resident;
   std::function<engine::ResidencyStatus()> residency_status;
   std::function<void()> cancel;
   std::function<nlohmann::json()> list_models;
   std::function<std::optional<engine::ModelSpec>(std::string_view)> resolve_spec;
   std::function<const engine::Family*(std::string_view)> resolve_family;
+  std::function<void(std::span<const std::filesystem::path>, const std::filesystem::path&,
+                     const engine::VideoEncodeOptions&, std::string_view)> concat_clips;
   std::string gpu_name = "CUDA GPU";
   std::string default_model = "tela";
   std::filesystem::path models_dir;
@@ -91,6 +123,8 @@ struct RenderBackend {
   bool preload_codecs = true;
   bool strict_fastpath = false;
   bool initially_ready = true;
+  bool start_free = false;
+  std::int64_t idle_unload_ms = 0;
 };
 
 bool has_header_crlf(std::string_view value) noexcept;

@@ -7,6 +7,7 @@
 #include "tela/engine.h"
 #include "output_name.h"
 #include "preview.h"
+#include "shots.h"
 
 #include <algorithm>
 #include <chrono>
@@ -41,54 +42,8 @@ struct RenderCli {
   float preview_scale = 1.0f;
 };
 
-struct ShotEntry {
-  RenderSpec spec;
-  RefBundle refs;
-  bool has_refs = false;
-  std::optional<bool> chain;
-  bool has_seed = false;
-  bool has_cfg = false;
-};
-
-int resolve_frames_for_fps(const RenderSpec& spec, double fps) {
-  if (spec.frames > 0) return spec.frames;
-  if (spec.seconds) return std::max(1, int(std::nearbyint(*spec.seconds * (fps > 0.0 ? fps : 24.0))));
-  return 0;
-}
-
-bool is_off_token(std::string_view s) {
-  const std::string low = ascii_lower(s);
-  return low.empty() || low == "none" || low == "off";
-}
-
 bool is_latent_output_ext(const fs::path& path) {
   return !path.empty() && ascii_lower(path.extension().string()) == ".safetensors";
-}
-
-bool is_inactive_latent_only_val(std::string_view v) {
-  const std::string low = ascii_lower(parse::trim(v));
-  return low.empty() || low == "0" || low == "off" || low == "none" || low == "false";
-}
-
-std::string active_latent_only_key(std::span<const std::string> opts) {
-  std::vector<std::pair<std::string, std::string>> last;
-  for (const std::string& o : opts) {
-    const auto [k, v, has_eq] = parse::split_pair(o, true);
-    const engine::OptionDef* def = find_known_option(k);
-    if (!def || def->role != engine::OptionRole::latent_only) continue;
-    const std::string val = has_eq ? std::string(v) : std::string("1");
-    auto it = std::find_if(last.begin(), last.end(), [&](const auto& p) { return p.first == k; });
-    if (it != last.end()) it->second = val;
-    else last.emplace_back(k, val);
-  }
-  for (const auto& [k, v] : last)
-    if (!is_inactive_latent_only_val(v)) return k;
-  return {};
-}
-
-bool is_decode_disabled(std::span<const std::string> opts) {
-  const std::string v = find_option_value(opts, "decode");
-  return !v.empty() && is_inactive_latent_only_val(v);
 }
 
 void write_latent_output(const tela_engine* eng, const tela_outputs& out, const tela_output_spec& spec,
@@ -137,44 +92,6 @@ RenderSpec make_resolved_spec(const RenderSpec& base, const engine::RenderMeta& 
   if (frames > 0) { s.frames = frames; s.seconds.reset(); }
   if (batch_guide) s.refs.push_back(parse::utf8_from_path(*batch_guide));
   return s;
-}
-
-struct ShotFrames {
-  std::string first = "off";
-  std::string last = "off";
-  bool chains_prev = false;
-};
-
-ShotFrames resolve_shot_frames(const ShotEntry& sh, std::string_view cli_ff, std::string_view cli_lf,
-                               std::string_view ff_key, std::string_view lf_key, std::size_t idx, std::size_t total) {
-  ShotFrames out;
-  const std::string sh_ff = ff_key.empty() ? std::string{} : find_option_value(sh.spec.options, ff_key);
-  const std::string sh_lf = lf_key.empty() ? std::string{} : find_option_value(sh.spec.options, lf_key);
-  if (!sh_ff.empty()) {
-    const std::string low = ascii_lower(sh_ff);
-    if (low == "prev" || low == "chain") out.chains_prev = (idx > 0);
-    else if (!is_off_token(low)) out.first = sh_ff;
-  } else if (idx == 0 && !is_off_token(cli_ff)) {
-    out.first = std::string(cli_ff);
-  } else if (idx > 0 && sh.chain.value_or(true)) {
-    out.chains_prev = true;
-  }
-  if (!sh_lf.empty()) {
-    if (!is_off_token(sh_lf)) out.last = sh_lf;
-  } else if (idx + 1 == total && !is_off_token(cli_lf)) {
-    out.last = std::string(cli_lf);
-  }
-  return out;
-}
-
-std::string role_key(engine::OptionRole role) {
-  const engine::OptionDef* def = find_known_role(role);
-  return def ? std::string(def->key) : std::string{};
-}
-
-std::string role_value(std::span<const std::string> opts, engine::OptionRole role) {
-  const std::string k = role_key(role);
-  return k.empty() ? std::string{} : find_option_value(opts, k);
 }
 
 std::vector<std::string> collect_asset_values(std::span<const std::string> opts, std::string_view subdir) {
@@ -341,67 +258,6 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   if (cli.spec.frames > 0 && cli.spec.seconds) usage("--frames and --seconds cannot both be set");
   if (cli.spec.seed == 0) cli.spec.seed = random_seed();
   return cli;
-}
-
-std::vector<ShotEntry> load_shots_json(const std::string& raw) {
-  std::string text;
-  if (!raw.empty() && raw.front() == '@') {
-    text = resolve_prompt_text(raw);
-  } else if (raw.empty() || raw.front() == '[' || raw.front() == '{' ||
-             raw.find('\n') != std::string::npos || raw.find('\r') != std::string::npos ||
-             raw.find('\0') != std::string::npos) {
-    text = raw;
-  } else {
-    std::error_code ec;
-    text = fs::is_regular_file(path_from_utf8(raw), ec) ? resolve_prompt_text("@" + raw) : raw;
-  }
-  const nlohmann::json doc = nlohmann::json::parse(text);
-  const nlohmann::json* arr = doc.is_array() ? &doc
-                                             : (doc.is_object() && doc.contains("shots") && doc["shots"].is_array()
-                                                    ? &doc["shots"]
-                                                    : nullptr);
-  if (!arr || arr->empty()) throw std::runtime_error("--shots: expected a non-empty JSON array of shots");
-  std::vector<ShotEntry> shots;
-  shots.reserve(arr->size());
-  for (std::size_t i = 0; i < arr->size(); ++i) {
-    const nlohmann::json& obj = (*arr)[i];
-    if (!obj.is_object() || !obj.contains("prompt") || !obj["prompt"].is_string())
-      throw std::runtime_error("--shots: shot " + std::to_string(i + 1) + " is missing a string 'prompt'");
-    nlohmann::json spec_obj = obj;
-    ShotEntry entry;
-    if (spec_obj.contains("chain") && spec_obj["chain"].is_boolean()) {
-      entry.chain = spec_obj["chain"].get<bool>();
-      spec_obj.erase("chain");
-    }
-    if (spec_obj.contains("continue") && spec_obj["continue"].is_boolean()) {
-      entry.chain = spec_obj["continue"].get<bool>();
-      spec_obj.erase("continue");
-    }
-    entry.has_refs = spec_obj.contains("ref") || spec_obj.contains("refs");
-    entry.has_seed = spec_obj.contains("seed") && !spec_obj["seed"].is_null();
-    entry.has_cfg = spec_obj.contains("cfg") && !spec_obj["cfg"].is_null();
-    parse_spec_json(spec_obj, entry.spec, SpecPolicy::local_fs, nullptr, nullptr, true);
-    if (entry.spec.frames > 0 && entry.spec.seconds)
-      throw std::runtime_error("--shots: shot " + std::to_string(i + 1) + " cannot set both 'frames' and 'seconds'");
-    entry.refs = parse_refs(entry.spec.refs);
-    shots.push_back(std::move(entry));
-  }
-  return shots;
-}
-
-void validate_shot_media_upfront(const std::vector<ShotEntry>& shots) {
-  const std::string ff_key = role_key(engine::OptionRole::first_frame);
-  for (const ShotEntry& sh : shots) {
-    RenderSpec filtered = sh.spec;
-    filtered.options.erase(std::remove_if(filtered.options.begin(), filtered.options.end(), [&](const std::string& o) {
-                             const auto [k, v, has_eq] = parse::split_pair(o, true);
-                             if (!has_eq || k != ff_key) return false;
-                             const std::string low = ascii_lower(v);
-                             return low == "prev" || low == "chain";
-                           }),
-                           filtered.options.end());
-    validate_local_media_inputs(filtered);
-  }
 }
 
 struct ProbedCliTarget {
@@ -890,60 +746,16 @@ void run_shots(const RenderCli& cli) {
   if (cli.has_prompt) throw std::runtime_error("--shots cannot be combined with --prompt");
   if (is_latent_output_ext(cli.output))
     throw std::runtime_error("--shots cannot be combined with .safetensors latent output");
-  if (const std::string lkey = active_latent_only_key(cli.spec.options); !lkey.empty())
-    throw std::runtime_error("--shots cannot be combined with --" + lkey);
-  if (is_decode_disabled(cli.spec.options))
-    throw std::runtime_error("--shots cannot be combined with --decode=off");
-  if (!is_off_token(find_option_value(cli.spec.options, "save-request")))
-    throw std::runtime_error("--shots cannot be combined with --save-request");
-  if (!dub_source_video(cli.spec.options).empty())
-    throw std::runtime_error("--shots cannot be combined with --dub");
   engine::require_media_tool("ffmpeg", "--shots");
-  check_refs_exist(cli.refs);
-  validate_local_media_inputs(cli.spec);
-
-  const std::string ff_key = role_key(engine::OptionRole::first_frame);
-  const std::string lf_key = role_key(engine::OptionRole::last_frame);
-  const std::string cli_ff = role_value(cli.spec.options, engine::OptionRole::first_frame);
-  const std::string cli_lf = role_value(cli.spec.options, engine::OptionRole::last_frame);
 
   const std::vector<ShotEntry> shots = load_shots_json(cli.shots);
-  for (std::size_t i = 0; i < shots.size(); ++i) {
-    const ShotEntry& sh = shots[i];
-    const std::string tag = "--shots: shot " + std::to_string(i + 1) + ": ";
-    if (const std::string lkey = active_latent_only_key(sh.spec.options); !lkey.empty())
-      throw std::runtime_error(tag + "cannot use --" + lkey + " in --shots");
-    if (is_decode_disabled(sh.spec.options))
-      throw std::runtime_error(tag + "cannot use --decode=off in --shots");
-    if (!is_off_token(find_option_value(sh.spec.options, "save-request")))
-      throw std::runtime_error(tag + "cannot use --save-request in --shots");
-    const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
-    check_refs_exist(eff_refs, tag);
-    const ShotFrames sf = resolve_shot_frames(sh, cli_ff, cli_lf, ff_key, lf_key, i, shots.size());
-    if (sf.first != "off" && !fs::exists(sf.first))
-      throw std::runtime_error(tag + "no such first frame " + sf.first);
-    if (sf.last != "off" && !fs::exists(sf.last))
-      throw std::runtime_error(tag + "no such last frame " + sf.last);
-    std::vector<std::string> check_opts;
-    for (const auto& list : {cli.spec.options, sh.spec.options})
-      for (const std::string& o : list)
-        if (const std::string k = parse::split_pair(o, true).key; k != "checkpoint" && k != "preset")
-          check_opts.push_back(o);
-    check_audio_ref_mode(eff_refs.audios.size(), check_opts);
-    if (!ff_key.empty() && (sf.chains_prev || sf.first != "off"))
-      check_opts.push_back(ff_key + "=" + (sf.chains_prev ? "chain" : sf.first));
-    if (!lf_key.empty() && sf.last != "off") check_opts.push_back(lf_key + "=" + sf.last);
-    if (eff_refs.has_prompt_refs()) check_opts.push_back("prompt-refs=" + prompt_refs_value(eff_refs));
-    if (!dub_source_video(check_opts).empty())
-      throw std::runtime_error(tag + "cannot use --dub in --shots");
-    preflight_validate_options(check_opts);
-    const float shot_cfg = sh.has_cfg ? sh.spec.cfg : cli.spec.cfg;
-    const std::string& shot_pneg = sh.spec.prompt_neg.empty() ? cli.spec.prompt_neg : sh.spec.prompt_neg;
-    if (shot_cfg > 1.0f && parse::trim(shot_pneg).empty())
-      throw engine::ValidationError(tag + "cfg: --cfg > 1.0 requires a non-empty --prompt-neg (negative prompt)",
-                                    "prompt-neg");
-  }
-  validate_shot_media_upfront(shots);
+  const ProbedCliTarget pre_target = probe_cli_target(cli.spec.options);
+  engine::ModelSpec standalone_spec{};
+  standalone_spec.is_upscaler = true;
+  const engine::Family* pre_family = pre_target.probed ? pre_target.probed->family : nullptr;
+  const engine::ModelSpec* pre_mspec =
+      pre_target.probed ? &pre_target.probed->spec : (pre_target.standalone_upscaler ? &standalone_spec : nullptr);
+  validate_shots_upfront(cli.spec, cli.refs, shots, SpecPolicy::local_fs, pre_family, pre_mspec);
 
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
   const output_name::Spec out_spec{cli.output, eff_name, {}, false, output_name::overwrite_enabled()};
@@ -957,80 +769,62 @@ void run_shots(const RenderCli& cli) {
   tela_output_spec init_spec{};
   tela_get_output_spec(engine.handle, &init_spec);
   const double shot_fps = init_spec.fps > 0.f ? double(init_spec.fps) : 24.0;
-  const int cli_default_frames = resolve_frames_for_fps(cli.spec, shot_fps);
 
-  const fs::path tmp_dir = fs::temp_directory_path() /
-                           ("tela-shots-" + std::to_string(os::process_id()) + "-" + std::to_string(random_seed()));
-  fs::create_directories(tmp_dir);
-  struct DirCleanup {
-    fs::path dir;
-    ~DirCleanup() { std::error_code ec; fs::remove_all(dir, ec); }
-  } cleanup{tmp_dir};
+  output_name::Fields pre_fields;
+  pre_fields.prompt = shots[0].spec.prompt;
+  pre_fields.model = meta.model;
+  pre_fields.quant = meta.quant;
+  pre_fields.seed = cli.spec.seed;
+  pre_fields.width = cli.spec.width;
+  pre_fields.height = cli.spec.height;
+  fs::path saved_path;
 
-  std::vector<fs::path> shot_mp4s;
-  shot_mp4s.reserve(shots.size());
-  fs::path prev_last_frame;
-  const int req_w = cli.spec.width, req_h = cli.spec.height;
-  int final_w = cli.spec.width, final_h = cli.spec.height, total_frames = 0;
-
-  for (std::size_t i = 0; i < shots.size(); ++i) {
-    const ShotEntry& sh = shots[i];
-    const ShotFrames sf = resolve_shot_frames(sh, cli_ff, cli_lf, ff_key, lf_key, i, shots.size());
-    const std::string ff =
-        sf.chains_prev ? (prev_last_frame.empty() ? "off" : parse::utf8_from_path(prev_last_frame)) : sf.first;
-    const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
-    engine.set(build_shot_options(cli.spec.options, sh.spec.options, ff_key, ff, lf_key, sf.last,
-                                  prompt_refs_value(eff_refs)));
-
-    const int eff_frames =
-        (sh.spec.frames > 0 || sh.spec.seconds) ? resolve_frames_for_fps(sh.spec, shot_fps) : cli_default_frames;
-    const LoadedRefs media = load_refs(eff_refs, eff_frames <= 0 ? 0 : eff_frames + 32);
-    const std::uint64_t seed = sh.has_seed ? sh.spec.seed : (cli.spec.seed + i);
-    const float cfg = sh.has_cfg ? sh.spec.cfg : cli.spec.cfg;
-    const std::string& pneg = sh.spec.prompt_neg.empty() ? cli.spec.prompt_neg : sh.spec.prompt_neg;
-    const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, sh.spec.prompt,
-                                          req_w, req_h, eff_frames, seed, pneg, cfg);
-    bool had_preview = false;
-    const std::string label = "shot_" + std::to_string(i + 1) + "_" + std::to_string(shots.size());
-    const tela_outputs out = render_with_hud(engine, inputs, label, cli.preview_scale, detach, had_preview);
-    final_w = out.width;
-    final_h = out.height;
-    total_frames += out.frame_count;
-
-    const fs::path shot_mp4 = tmp_dir / (label + ".mp4");
-    tela_output_spec out_spec_v{};
-    tela_get_output_spec(engine.handle, &out_spec_v);
-    engine::write_clip(out, shot_mp4, cli.spec.video_encode, out_spec_v.fps > 0.f ? double(out_spec_v.fps) : shot_fps);
-    shot_mp4s.push_back(shot_mp4);
-
-    if (out.frames && out.frame_count > 0) {
-      prev_last_frame = tmp_dir / (label + "_last.png");
-      tela_outputs last_view = out;
-      last_view.frames = out.frames + std::size_t(out.frame_count - 1) * out.width * out.height * 3;
-      last_view.frame_count = 1;
-      engine::write_image(last_view, prev_last_frame);
-    }
-    log("shot", std::string("i=") + std::to_string(i + 1) + "/" + std::to_string(shots.size()) +
-                    " frames=" + std::to_string(out.frame_count) + " encode_ms=" + std::to_string(out.encode_ms) +
-                    " sample_ms=" + std::to_string(out.sample_ms) + " decode_ms=" + std::to_string(out.decode_ms));
-  }
-
-  output_name::Fields fields;
-  fields.prompt = shots[0].spec.prompt;
-  fields.model = meta.model;
-  fields.quant = meta.quant;
-  fields.seed = cli.spec.seed;
-  fields.width = final_w;
-  fields.height = final_h;
-  fields.frames = total_frames;
-  auto reserved = output_name::reserve(out_spec, fields);
-  RenderSpec resolved = make_resolved_spec(cli.spec, meta, engine.handle, final_w, final_h, total_frames);
-  if (resolved.prompt.empty() && !shots.empty()) resolved.prompt = shots[0].spec.prompt;
-  const std::string embed_json = cli.metadata == MetadataMode::embed ? spec_to_json(resolved).dump() : std::string{};
-  engine::concat_clips(shot_mp4s, reserved.path(), cli.spec.video_encode, embed_json);
-  reserved.commit();
-  if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(reserved.path(), resolved);
-  log("saved", reserved.path().string());
+  (void)execute_shots(
+      cli.spec, cli.refs, shots, shot_fps, {}, cli.spec.video_encode, {}, nullptr, {},
+      [&](const ShotRenderContext& ctx) -> ShotRenderOutput {
+        engine.set(ctx.spec.options);
+        const LoadedRefs media = load_refs(ctx.eff_refs, ctx.spec.frames <= 0 ? 0 : ctx.spec.frames + 32);
+        const tela_inputs inputs =
+            build_inputs(media.guide_views, media.sheet_views, media.audio_views, ctx.spec.prompt, ctx.spec.width,
+                         ctx.spec.height, ctx.spec.frames, ctx.spec.seed, ctx.spec.prompt_neg, ctx.spec.cfg);
+        bool had_preview = false;
+        const std::string label = "shot_" + std::to_string(ctx.index + 1) + "_" + std::to_string(ctx.total);
+        const tela_outputs out = render_with_hud(engine, inputs, label, cli.preview_scale, detach, had_preview);
+        tela_output_spec out_spec_v{};
+        tela_get_output_spec(engine.handle, &out_spec_v);
+        engine::write_clip(out, ctx.shot_mp4, cli.spec.video_encode,
+                           out_spec_v.fps > 0.f ? double(out_spec_v.fps) : shot_fps);
+        bool wrote_last = false;
+        if (!ctx.last_frame_png.empty() && out.frames && out.frame_count > 0) {
+          tela_outputs last_view = out;
+          last_view.frames = out.frames + std::size_t(out.frame_count - 1) * out.width * out.height * 3;
+          last_view.frame_count = 1;
+          engine::write_image(last_view, ctx.last_frame_png);
+          wrote_last = true;
+        }
+        log("shot", std::string("i=") + std::to_string(ctx.index + 1) + "/" + std::to_string(ctx.total) +
+                        " frames=" + std::to_string(out.frame_count) + " encode_ms=" + std::to_string(out.encode_ms) +
+                        " sample_ms=" + std::to_string(out.sample_ms) + " decode_ms=" + std::to_string(out.decode_ms));
+        return ShotRenderOutput{out.frame_count, out.width, out.height, out.encode_ms, out.pack_ms, out.restore_ms,
+                                out.sample_ms, out.decode_ms, 0.0, out.is_cache_hit != 0, out.audio_samples,
+                                out.audio_rate, wrote_last};
+      },
+      {},
+      [&](std::span<const fs::path> shot_mp4s, const ShotRunStats& stats) {
+        output_name::Fields fields = pre_fields;
+        fields.width = stats.width;
+        fields.height = stats.height;
+        fields.frames = stats.frames;
+        auto reserved = output_name::reserve(out_spec, fields);
+        RenderSpec resolved = make_resolved_spec(cli.spec, meta, engine.handle, stats.width, stats.height, stats.frames);
+        if (resolved.prompt.empty() && !shots.empty()) resolved.prompt = shots[0].spec.prompt;
+        const std::string embed_json = cli.metadata == MetadataMode::embed ? spec_to_json(resolved).dump() : std::string{};
+        engine::concat_clips(shot_mp4s, reserved.path(), cli.spec.video_encode, embed_json);
+        reserved.commit();
+        if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(reserved.path(), resolved);
+        saved_path = reserved.path();
+      });
+  log("saved", saved_path.string());
 }
 
 }

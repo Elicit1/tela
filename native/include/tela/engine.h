@@ -189,6 +189,8 @@ TELA_API int tela_get_audio_latent(const tela_engine* engine, const float** data
 // the next step or end of sampling.
 TELA_API int tela_get_preview_frames(const tela_engine* engine, const uint8_t** rgb, int* frame_count,
                                      int* width, int* height, float* fps);
+TELA_API int tela_get_progress_pass(const tela_engine* engine, int* pass_index, int* pass_count,
+                                    double* band_start, double* band_end);
 
 #ifdef __cplusplus
 }

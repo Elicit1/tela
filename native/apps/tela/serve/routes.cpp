@@ -484,6 +484,8 @@ void handle_health(serve_detail::ServerCore& s, httplib::Response& res) {
             {{"status", is_r ? "ok" : (s.draining.load(std::memory_order_acquire) ? "draining" : "loading")},
              {"ok", true}, {"ready", is_r}, {"version", TELA_VERSION}, {"abi_version", tela_abi_version()},
              {"gpu", s.backend.gpu_name}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb},
+             {"vram_loaded", s.is_vram_loaded()},
+             {"idle_unload_seconds", s.backend.idle_unload_ms > 0 ? (s.backend.idle_unload_ms / 1000) : 0},
              {"preload_codecs", eff_preload}, {"renders", s.renders.load(std::memory_order_relaxed)},
              {"jobs_queued", queued}, {"jobs_in_progress", running},
              {"perf", std::move(perf_json)},
@@ -854,8 +856,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   nlohmann::json data = nlohmann::json::array();
   int out_w = 0, out_h = 0;
 
-  s.active_image_renders.fetch_add(1, std::memory_order_acq_rel);
-  const ScopeGuard image_render_guard{[&] { s.active_image_renders.fetch_sub(1, std::memory_order_acq_rel); }};
+  serve_detail::SyncRenderGuard image_render_guard(s);
   for (int i = 0; i < parsed.count; ++i) {
     if (s.draining.load(std::memory_order_acquire))
       throw BadRequest("server is shutting down", std::nullopt, 503, "service_unavailable");
@@ -872,6 +873,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
     item_spec.out = out_path.string();
     auto out_art = std::make_shared<ArtifactFile>(out_path);
     const RenderResult rr = s.backend.render(item_spec, {});
+    image_render_guard.mark_succeeded();
     s.renders.fetch_add(1, std::memory_order_relaxed);
     out_w = rr.width, out_h = rr.height;
     std::error_code sz_ec;
@@ -895,6 +897,8 @@ struct ParsedVideoRequest {
   std::optional<engine::ModelSpec> mspec;
   std::optional<std::string> size_val, width_val, height_val;
   std::string mask_path, mask_suffix;
+  std::vector<ShotEntry> shots;
+  bool has_preview = false;
   bool standalone_up = false;
 };
 
@@ -909,6 +913,11 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
     if (norm == "prompt") {
       apply_spec_field(spec, "prompt", field.content, SpecPolicy::http_upload, out.family, &resolver);
       has_prompt = true;
+    } else if (norm == "shots") {
+      out.shots = load_shots_json(field.content, SpecPolicy::http_upload, out.family, &resolver);
+    } else if (norm == "preview") {
+      spec.preview = validate_http_preview(field.content);
+      out.has_preview = true;
     } else if (norm == "size") out.size_val = field.content;
     else if (norm == "width") out.width_val = field.content;
     else if (norm == "height") out.height_val = field.content;
@@ -935,7 +944,8 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
       apply_spec_field(spec, k, field.content, SpecPolicy::http_upload, out.family, &resolver);
     }
   }
-  out.standalone_up = validate_http_upscaler_and_prompt(s, spec, out.mspec, out.family, has_prompt, true, false);
+  out.standalone_up =
+      validate_http_upscaler_and_prompt(s, spec, out.mspec, out.family, has_prompt || !out.shots.empty(), true, false);
   apply_http_geometry(spec, out.size_val, out.width_val, out.height_val, out.family, resolver);
   for (const auto& [k, f] : req.form.files) {
     const std::string norm = ascii_lower(k);
@@ -969,10 +979,28 @@ void parse_video_json(serve_detail::ServerCore& s, const httplib::Request& req, 
     }
     j.erase("input_reference");
   }
+  if (j.contains("shots") && !j["shots"].is_null()) {
+    out.shots = parse_shots_array(j["shots"], SpecPolicy::http_upload, out.family, &resolver);
+    j.erase("shots");
+  }
+  if (j.contains("preview") && !j["preview"].is_null()) {
+    const auto& pv = j["preview"];
+    if (pv.is_boolean()) {
+      spec.preview = pv.get<bool>() ? "on" : "off";
+    } else if (pv.is_string()) {
+      spec.preview = validate_http_preview(pv.get<std::string>());
+    } else {
+      throw BadRequest("'preview' must be a boolean or string", "preview");
+    }
+    out.has_preview = true;
+    j.erase("preview");
+  }
   extract_typed_refs_and_inpaint_mask(j, spec, resolver, out.mask_path, out.mask_suffix);
   extract_json_geometry(j, out.size_val, out.width_val, out.height_val);
   parse_spec_json(j, spec, SpecPolicy::http_upload, out.family, &resolver, false);
-  out.standalone_up = validate_http_upscaler_and_prompt(s, spec, out.mspec, out.family, !spec.prompt.empty(), true, true);
+  out.standalone_up =
+      validate_http_upscaler_and_prompt(s, spec, out.mspec, out.family, !spec.prompt.empty() || !out.shots.empty(),
+                                        true, true);
   apply_http_geometry(spec, out.size_val, out.width_val, out.height_val, out.family, resolver);
 }
 
@@ -1010,6 +1038,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
       rec->spec.frames = remix_src.frames;
       rec->spec.seconds = remix_src.seconds;
     }
+    if (!parsed.has_preview && !remix_src.preview.empty()) rec->spec.preview = remix_src.preview;
   }
   wire_mask(s, rec->spec, parsed.mask_path, rec->temp_inputs, parsed.family, parsed.mask_suffix, false);
 
@@ -1023,6 +1052,17 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
     rec->spec.frames = std::max(1, int(std::nearbyint(*rec->spec.seconds * fps)));
   validate_spec_geometry(rec->spec);
   preflight_validate_spec(rec->spec, parsed.family, parsed.mspec);
+  if (!parsed.shots.empty()) {
+    if (!remix_from.empty()) throw BadRequest("shots cannot be combined with remix", "shots");
+    if (!rec->spec.prompt.empty()) throw BadRequest("shots cannot be combined with prompt", "shots");
+    engine::ModelSpec standalone_spec{};
+    standalone_spec.is_upscaler = true;
+    const engine::ModelSpec* eff_sp = parsed.mspec ? &*parsed.mspec : (parsed.standalone_up ? &standalone_spec : nullptr);
+    validate_shots_upfront(rec->spec, parse_refs(rec->spec.refs), parsed.shots, SpecPolicy::http_upload, parsed.family,
+                           eff_sp);
+    rec->shots = std::move(parsed.shots);
+    rec->family = parsed.family;
+  }
 
   if (!remix_from.empty()) {
     const std::uint64_t n = s.seq.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1089,7 +1129,9 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
     if (spec.out.empty()) throw BadRequest("missing required string field 'out'", "out");
     validate_spec_geometry(spec);
     if (!s.backend.render) throw std::runtime_error("render backend not configured");
+    serve_detail::SyncRenderGuard legacy_guard(s);
     const RenderResult rr = s.backend.render(spec, {});
+    legacy_guard.mark_succeeded();
     s.renders.fetch_add(1, std::memory_order_relaxed);
     send_json(res, 200, {{"ok", true}, {"out", rr.out}, {"frames", rr.frames}, {"width", rr.width}, {"height", rr.height},
                          {"wall_ms", rr.wall_ms}, {"dit_ms", rr.dit_ms}, {"encode_ms", rr.encode_ms},
@@ -1106,6 +1148,7 @@ std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s
       p == "/v1/refmods" || single_segment_suffix(p, "/v1/models/") ||
       single_segment_between(p, "/v1/images/", "/content") ||
       single_segment_between(p, "/v1/videos/", "/content") ||
+      single_segment_between(p, "/v1/videos/", "/preview") ||
       single_segment_between(p, "/v1/videos/", "/events"))
     return "GET";
   if (p == "/free" || (p == "/render" && s.backend.allow_legacy_render) || p == "/v1/images/generations" ||
@@ -1190,6 +1233,31 @@ void handle_get_route(serve_detail::ServerCore& s, const httplib::Request& req, 
     }
     return;
   }
+  if (const auto id_sv = single_segment_between(p, "/v1/videos/", "/preview")) {
+    const std::string id(*id_sv);
+    const auto lookup = s.get_video_preview(id);
+    switch (lookup.status) {
+      case serve_detail::PreviewLookup::Status::ok:
+        res.status = 200;
+        res.set_header("Cache-Control", "no-store");
+        res.set_header("X-Tela-Preview-Step", std::to_string(lookup.frame.step));
+        res.set_header("X-Tela-Preview-Steps", std::to_string(lookup.frame.steps));
+        res.set_header("X-Tela-Preview-Seq", std::to_string(lookup.frame.seq));
+        res.set_content(*lookup.frame.png, "image/png");
+        break;
+      case serve_detail::PreviewLookup::Status::not_found:
+        send_json(res, 404, openai_error(404, "video job not found: " + id, "id"));
+        break;
+      case serve_detail::PreviewLookup::Status::finished:
+        send_json(res, 404, openai_error(404, "preview is only available while a video job is in_progress", "id",
+                                         "preview_unavailable"));
+        break;
+      case serve_detail::PreviewLookup::Status::not_ready:
+        send_json(res, 404, openai_error(404, "no preview frame available yet", "id", "preview_not_ready"));
+        break;
+    }
+    return;
+  }
   if (const auto id_sv = single_segment_between(p, "/v1/videos/", "/events")) {
     s.handle_video_events(res, *id_sv);
     return;
@@ -1212,7 +1280,7 @@ void handle_post_route(serve_detail::ServerCore& s, const httplib::Request& req,
   const std::string& p = req.path;
   if (p == "/free") {
     if (!s.backend.free_vram) { send_json(res, 500, openai_error(500, "free_vram unavailable")); return; }
-    const auto [free_mb, total_mb] = s.backend.free_vram();
+    const auto [free_mb, total_mb] = s.free_vram_now();
     send_json(res, 200, {{"ok", true}, {"status", "ok"}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb}});
     return;
   }

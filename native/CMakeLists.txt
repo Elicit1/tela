@@ -563,10 +563,12 @@ endif()
 
 add_library(tela_cli_support STATIC
   apps/tela/render_spec.cpp
+  apps/tela/shots.cpp
   apps/tela/pull.cpp
   apps/tela/serve/jobs.cpp
   apps/tela/serve/routes.cpp
   apps/tela/serve/http.cpp
+  apps/tela/serve/preview.cpp
   apps/tela/preview.cpp
 )
 target_include_directories(tela_cli_support PUBLIC ${PROJECT_SOURCE_DIR}/apps/tela)

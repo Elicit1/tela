@@ -551,6 +551,12 @@ void render(tela_engine& e, const tela_inputs& in, tela_outputs& out) {
     validate_upscaler_dimensionality(in.frames, e.upscaler_spec);
   }
   const CancelScope cancel_scope(e, e.pipeline.get());
+  e.progress_bands.reset();
+  e.pipeline->set_progress_tracker(&e.progress_bands);
+  ScopeGuard detach_progress_tracker([&] {
+    if (e.pipeline) e.pipeline->set_progress_tracker(nullptr);
+    e.progress_bands.reset();
+  });
   if (e.needs_reconfigure) {
     e.pipeline->configure(e.options, e.profile, e.stream, e.progress_fn, e.progress_ctx);
     e.needs_reconfigure = false;
@@ -559,12 +565,27 @@ void render(tela_engine& e, const tela_inputs& in, tela_outputs& out) {
   perf::StrictFastpathScope strict_scope(e.options.is_strict_fastpath,
                                          e.options.has_explicit_strict_fastpath || e.options.is_strict_fastpath);
 
+  const std::vector<ProgressBand> chain_bands =
+      e.upscaler_family ? compute_progress_bands(std::array<double, 2>{3.0, 1.0}) : std::vector<ProgressBand>{};
+  struct SuppressDoneCtx {
+    tela_progress_fn fn = nullptr;
+    void* ctx = nullptr;
+  } suppress_done{e.progress_fn, e.progress_ctx};
+  auto suppress_done_fn = [](void* raw, const tela_progress_event* ev) {
+    auto* c = static_cast<SuppressDoneCtx*>(raw);
+    if (c && c->fn && ev && ev->stage != TELA_STAGE_DONE) c->fn(c->ctx, ev);
+  };
+  const tela_progress_fn stage1_fn = (e.upscaler_family && e.progress_fn) ? +suppress_done_fn : e.progress_fn;
+  void* stage1_ctx = (e.upscaler_family && e.progress_fn) ? static_cast<void*>(&suppress_done) : e.progress_ctx;
+
   RenderResult base;
   RenderMeta base_meta;
   ModelSpec ms;
   {
+    std::optional<ScopedProgressBand> stage1_band;
+    if (!chain_bands.empty()) stage1_band.emplace(&e.progress_bands, chain_bands[0]);
     perf::RunScope perf_stage1;
-    base = e.pipeline->render(in, e.stream, e.progress_fn, e.progress_ctx);
+    base = e.pipeline->render(in, e.stream, stage1_fn, stage1_ctx);
     base_meta = e.pipeline->meta();
     ms = e.pipeline->spec();
   }
@@ -651,12 +672,15 @@ void render(tela_engine& e, const tela_inputs& in, tela_outputs& out) {
 
       auto up = e.upscaler_family->create();
       up->set_cancel_flag(&e.cancelled);
+      up->set_progress_tracker(&e.progress_bands);
       ScopeGuard up_guard([&] {
         gpu::NothrowDeviceGuard dg(dev);
+        up->set_progress_tracker(nullptr);
         up->set_cancel_flag(nullptr);
         up->release_vram(e.stream);
         gpu::drain_teardown(e.stream);
       });
+      ScopedProgressBand stage2_band(&e.progress_bands, chain_bands[1]);
       up->configure(e.upscaler_options, e.profile, e.stream, e.progress_fn, e.progress_ctx);
 
       xfer.materialize_frames();

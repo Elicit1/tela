@@ -128,4 +128,17 @@ int tela_get_preview_frames(const tela_engine* engine, const uint8_t** rgb, int*
   return 0;
 }
 
+int tela_get_progress_pass(const tela_engine* engine, int* pass_index, int* pass_count,
+                           double* band_start, double* band_end) {
+  if (!engine) {
+    return guarded(open_error, [] { throw std::runtime_error("tela_get_progress_pass: engine must not be NULL"); });
+  }
+  const tela::engine::ProgressBand band = engine->progress_bands.current();
+  if (pass_index) *pass_index = band.index;
+  if (pass_count) *pass_count = band.count;
+  if (band_start) *band_start = band.start;
+  if (band_end) *band_end = band.end;
+  return 0;
+}
+
 }

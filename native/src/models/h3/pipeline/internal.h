@@ -76,6 +76,9 @@ struct TwoStagePlan {
   std::vector<float> stage1_knots;
   std::vector<float> stage2_knots;
   int stage1_stop_after_step = 0;
+  int stage1_steps = 0;
+  int stage2_steps = 0;
+  int stage2_windows = 1;
   float split_sigma = 0.f;
   bool skip_stage1_dit = false;
 };
@@ -181,6 +184,7 @@ void resolve_latent_upscaler_mode(model::LatentUpscalerSpec& spec, bool has_spat
                                   bool emit_log = false);
 void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common);
 TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head);
+std::vector<engine::ProgressBand> planned_two_stage_bands(const TwoStagePlan& plan, int stage1_windows = 1);
 void apply_stage2_canvas_lock(std::span<const float> lifted, engine::Canvas& canvas);
 void check_two_stage_upfront(const model::Options& opts, const model::Model& model, RenderState& s);
 void pack_request_from_encoded(const model::Options& opts, model::Model& model, engine::Codecs& codecs,

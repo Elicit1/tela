@@ -692,6 +692,7 @@ class H3Pipeline final : public engine::Pipeline {
       b.is_spark = s.eff_attn.variant == plan::Variant::spark ? 1 : 0, b.spark_topk = s.eff_attn.topk;
       b.cc = model_.profile.facts.cc, b.gpu_name = gpu_name_.c_str(), b.quant = model::quant_label(model_.profile.precision);
       b.vram_budget = options_.vram_budget_bytes, b.encode_ms = b.dit_ms = b.decode_ms = -1.0, b.cuda_stream = stream;
+      b.latent_channels = model::latent_channels;
       preview_tae_view_ = {};
       start_auto_preview_fetch(s.relay.fn != nullptr, s.eff_pack.is_lock_video);
     }
@@ -742,8 +743,17 @@ class H3Pipeline final : public engine::Pipeline {
     engine::Codecs::PrefetchGuard prep_guard;
     if (!s.two_stage.active) prep_guard = start_decode_prefetch();
 
+    const int stage1_windows = s.wplan.is_windowed() ? int(s.ctx_windows.size()) : 1;
+    const std::vector<engine::ProgressBand> two_stage_bands =
+        models::h3::planned_two_stage_bands(s.two_stage, stage1_windows);
+    const bool has_two_passes = two_stage_bands.size() == 2;
+
     model::Result dit_result;
-    if (!s.two_stage.skip_stage1_dit) dit_result = run_dit(s, in, stream, out);
+    if (!s.two_stage.skip_stage1_dit) {
+      std::optional<engine::ScopedProgressBand> s1_band;
+      if (has_two_passes) s1_band.emplace(progress_tracker_, two_stage_bands[0]);
+      dit_result = run_dit(s, in, stream, out);
+    }
     if (s.two_stage.active) {
       const bool run_stage2 =
           models::h3::run_latent_upscale_handoff(options_, model_, ensure_codecs(), dit_result, stream, s, out);
@@ -752,6 +762,8 @@ class H3Pipeline final : public engine::Pipeline {
       if (run_stage2) {
         const double s1_refiner = dit_result.refiner_ms, s1_sample = out.sample_ms, s1_restore = out.restore_ms;
         std::vector<double> s1_steps = std::move(dit_result.step_ms);
+        std::optional<engine::ScopedProgressBand> s2_band;
+        if (has_two_passes) s2_band.emplace(progress_tracker_, two_stage_bands[1]);
         dit_result = run_dit(s, in, stream, out);
         out.sample_ms += s1_sample, out.restore_ms += s1_restore, dit_result.refiner_ms += s1_refiner;
         s1_steps.insert(s1_steps.end(), dit_result.step_ms.begin(), dit_result.step_ms.end());
@@ -788,6 +800,7 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   void set_cancel_flag(const std::atomic<bool>* flag) noexcept override { cancel_flag_ = flag; }
+  void set_progress_tracker(engine::ProgressBandTracker* tracker) noexcept override { progress_tracker_ = tracker; }
 
   void free_vram(cudaStream_t stream) override {
     if (stream) gpu::sync_setup(stream);
@@ -1334,6 +1347,7 @@ class H3Pipeline final : public engine::Pipeline {
   bool dit_load_pending_ = false;
   bool banner_pending_ = false;
   const std::atomic<bool>* cancel_flag_ = nullptr;
+  engine::ProgressBandTracker* progress_tracker_ = nullptr;
 };
 
 void validate_options(const engine::Options& common) {

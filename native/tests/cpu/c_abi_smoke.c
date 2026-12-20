@@ -175,6 +175,13 @@ int main(void) {
   tela_cancel(NULL);
   check_cond(tela_get_audio_latent(NULL, &audio_data, &audio_floats, audio_shape, &audio_ndim) != 0,
              "tela_get_audio_latent(NULL) returns error");
+  {
+    int p_idx = -1, p_cnt = -1;
+    double b_lo = -1.0, b_hi = -1.0;
+    check_cond(tela_get_progress_pass(NULL, &p_idx, &p_cnt, &b_lo, &b_hi) != 0,
+               "tela_get_progress_pass(NULL) returns error");
+    check_cond(strlen(tela_error(NULL)) > 0, "tela_error(NULL) populated after tela_get_progress_pass(NULL)");
+  }
 
   check_cond(tela_w4a4_abi_version() == TELA_W4A4_ABI_VERSION && TELA_W4A4_ABI_VERSION == 1u,
              "tela_w4a4_abi_version == 1");
@@ -191,6 +198,6 @@ int main(void) {
   check_cond(tela_w4a8_linear(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 64, 256, 32, 256, NULL) == 0,
              "tela_w4a8_linear m=0 succeeds driverlessly");
 
-  puts("PASS c_abi_smoke (29 symbols, 7 ABI v5 structs)");
+  puts("PASS c_abi_smoke (30 symbols, 7 ABI v5 structs)");
   return 0;
 }
