@@ -1644,26 +1644,9 @@ EmbedMeta read_embed_meta(const Safetensors& checkpoint) {
   out.vocab_rows = static_cast<std::size_t>(tv.shape[0]);
   out.hidden = int(tv.shape[1]);
   if (tv.dtype == Dtype::i8) {
-    const std::string cq_key = base + ".comfy_quant";
-    if (checkpoint.has(cq_key)) {
-      const TensorView& cq = checkpoint.at(cq_key);
-      if (cq.dtype != Dtype::u8 || cq.shape.size() != 1 || cq.bytes == 0 || cq.bytes > 4096) {
-        throw std::runtime_error("text_encoder: " + cq_key + " must be 1D U8 with 1..4096 bytes");
-      }
-      const auto* p = reinterpret_cast<const char*>(cq.data);
-      const auto cq_json = nlohmann::json::parse(p, p + cq.bytes, nullptr, false);
-      if (cq_json.is_discarded() || !cq_json.is_object()) {
-        throw std::runtime_error("text_encoder: " + cq_key + " is not a valid JSON object");
-      }
-      if (cq_json.contains("convrot")) {
-        if (!cq_json["convrot"].is_boolean()) {
-          throw std::runtime_error("text_encoder: " + cq_key + " 'convrot' must be boolean");
-        }
-        if (cq_json["convrot"].get<bool>()) {
-          quant::verify_convrot_256(checkpoint, base, out.hidden);
-          out.convrot_256 = true;
-        }
-      }
+    if (const auto spec = quant::read_comfy_quant_spec(checkpoint, base); spec && spec->convrot.value_or(false)) {
+      quant::verify_convrot_256(checkpoint, base, out.hidden);
+      out.convrot_256 = true;
     }
     const TensorView& sv = checkpoint.at(base + ".weight_scale");
     const bool is_scalar = sv.bytes == sizeof(float) &&

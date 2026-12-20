@@ -297,24 +297,117 @@ std::size_t sweep_stale_temps(const std::filesystem::path& cache_dir, std::strin
   return removed;
 }
 
-int read_int8_convrot_groupsize(const Safetensors& st, std::string_view prefix, int cols) {
+namespace {
+
+struct QuantLayerJson {
+  nlohmann::json json;
+  std::string source;
+};
+
+const nlohmann::json* read_quant_metadata_layers(const Safetensors& st) {
+  constexpr std::size_t k_max_quant_metadata_bytes = std::size_t(16) << 20;
+  const auto it = st.metadata().find("_quantization_metadata");
+  if (it == st.metadata().end()) return nullptr;
+  if (it->second.size() > k_max_quant_metadata_bytes)
+    throw std::runtime_error(st.path().string() + ": _quantization_metadata exceeds 16 MiB limit");
+
+  struct QuantMetaCache {
+    bool valid = false;
+    std::string raw;
+    nlohmann::json layers;
+  };
+  thread_local QuantMetaCache cache;
+  if (!cache.valid || cache.raw != it->second) {
+    nlohmann::json root = nlohmann::json::parse(it->second, nullptr, false);
+    if (root.is_discarded() || !root.is_object() || !root.contains("layers") || !root["layers"].is_object())
+      throw std::runtime_error(st.path().string() +
+                               ": malformed _quantization_metadata (expected JSON object with object 'layers')");
+    cache.layers = std::move(root["layers"]);
+    cache.raw = it->second;
+    cache.valid = true;
+  }
+  return &cache.layers;
+}
+
+std::string_view strip_diffusion_root(std::string_view prefix) noexcept {
+  constexpr std::string_view k_model_diff = "model.diffusion_model.";
+  constexpr std::string_view k_diff = "diffusion_model.";
+  if (prefix.starts_with(k_model_diff)) return prefix.substr(k_model_diff.size());
+  if (prefix.starts_with(k_diff)) return prefix.substr(k_diff.size());
+  return prefix;
+}
+
+std::optional<QuantLayerJson> find_quant_metadata_layer(const Safetensors& st, std::string_view prefix) {
+  const nlohmann::json* layers = read_quant_metadata_layers(st);
+  if (!layers) return std::nullopt;
+  const std::string_view bare = strip_diffusion_root(prefix);
+  const std::array<std::string, 4> candidates{
+      std::string(prefix),
+      std::string(bare),
+      "model.diffusion_model." + std::string(bare),
+      "diffusion_model." + std::string(bare),
+  };
+  for (const std::string& cand : candidates) {
+    const auto lit = layers->find(cand);
+    if (lit == layers->end()) continue;
+    if (!lit->is_object())
+      throw std::runtime_error(st.path().string() + ": _quantization_metadata.layers['" + cand +
+                               "'] must be a JSON object");
+    return QuantLayerJson{*lit, "_quantization_metadata.layers['" + cand + "']"};
+  }
+  return std::nullopt;
+}
+
+std::optional<QuantLayerJson> read_comfy_quant_json(const Safetensors& st, std::string_view prefix) {
   constexpr std::size_t k_max_comfy_quant_bytes = 4096;
+  const std::string key = std::string(prefix) + ".comfy_quant";
+  if (st.has(key)) {
+    const TensorView& cq = st.at(key);
+    if (cq.dtype != Dtype::u8 || cq.shape.size() != 1 || cq.bytes == 0 || cq.bytes > k_max_comfy_quant_bytes)
+      throw std::runtime_error(st.path().string() + ": " + key + " must be 1D U8 with 1..4096 bytes");
+    std::string raw(cq.bytes, '\0');
+    const ByteSource src = st.slice(cq);
+    if (src.file) src.file->read_cached(src.offset_bytes, raw.data(), src.bytes);
+    else std::memcpy(raw.data(), src.ptr(), src.bytes);
+
+    nlohmann::json j = nlohmann::json::parse(raw, nullptr, false);
+    if (j.is_discarded() || !j.is_object())
+      throw std::runtime_error(st.path().string() + ": " + key + " is not a valid JSON object");
+    return QuantLayerJson{std::move(j), key};
+  }
+  return find_quant_metadata_layer(st, prefix);
+}
+
+}
+
+bool has_comfy_quant(const Safetensors& st, std::string_view prefix) {
+  if (st.has(std::string(prefix) + ".comfy_quant")) return true;
+  return find_quant_metadata_layer(st, prefix).has_value();
+}
+
+std::optional<ComfyQuantSpec> read_comfy_quant_spec(const Safetensors& st, std::string_view prefix) {
+  const auto layer = read_comfy_quant_json(st, prefix);
+  if (!layer) return std::nullopt;
+  ComfyQuantSpec out;
+  out.source = layer->source;
+  if (layer->json.contains("format") && layer->json["format"].is_string())
+    out.format = layer->json["format"].get<std::string>();
+  if (layer->json.contains("convrot")) {
+    if (!layer->json["convrot"].is_boolean())
+      throw std::runtime_error(st.path().string() + ": " + layer->source + " requires boolean 'convrot'");
+    out.convrot = layer->json["convrot"].get<bool>();
+  }
+  return out;
+}
+
+int read_int8_convrot_groupsize(const Safetensors& st, std::string_view prefix, int cols) {
   if (cols <= 0)
     throw std::runtime_error(std::string(prefix) + ": INT8-ConvRot requires cols > 0 (got " + std::to_string(cols) +
                              ")");
-  const std::string key = std::string(prefix) + ".comfy_quant";
-  if (!st.has(key)) throw std::runtime_error(st.path().string() + ": missing " + key);
-  const TensorView& cq = st.at(key);
-  if (cq.dtype != Dtype::u8 || cq.shape.size() != 1 || cq.bytes == 0 || cq.bytes > k_max_comfy_quant_bytes)
-    throw std::runtime_error(st.path().string() + ": " + key + " must be 1D U8 with 1..4096 bytes");
-  std::string raw(cq.bytes, '\0');
-  const ByteSource src = st.slice(cq);
-  if (src.file) src.file->read_cached(src.offset_bytes, raw.data(), src.bytes);
-  else std::memcpy(raw.data(), src.ptr(), src.bytes);
-
-  const nlohmann::json j = nlohmann::json::parse(raw, nullptr, false);
-  if (j.is_discarded() || !j.is_object())
-    throw std::runtime_error(st.path().string() + ": " + key + " is not a valid JSON object");
+  const auto layer = read_comfy_quant_json(st, prefix);
+  if (!layer) throw std::runtime_error(st.path().string() + ": missing " + std::string(prefix) + ".comfy_quant");
+  const nlohmann::json& j = layer->json;
+  const std::string& key = layer->source;
   if (!j.contains("format") || !j["format"].is_string())
     throw std::runtime_error(st.path().string() + ": " + key + " missing string 'format'");
   const std::string fmt = j["format"].get<std::string>();

@@ -202,6 +202,82 @@ void test_convrot_ssot() {
     require(!error_of([&] { quant::read_int8_row_scales(st, "bad_nan", k_d, tmp.data()); }).empty(), "NaN scale fails");
     require(!error_of([&] { quant::read_int8_row_scales(st, "bad_inf", k_d, tmp.data()); }).empty(), "Inf scale fails");
   }
+
+  {
+    const fs::path p = td.dir / "metadata_fallback.safetensors";
+    const std::string qmeta = R"({
+      "format_version": "1.0",
+      "layers": {
+        "blocks.0.attn.qkv_proj": {"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256},
+        "model.diffusion_model.blocks.1.attn.qkv_proj": {"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 64},
+        "diffusion_model.blocks.2.attn.qkv_proj": {"format": "nvfp4"},
+        "blocks.3.bad_w4a8": {"format": "asym_w4a8_int8", "convrot": true, "convrot_groupsize": 256},
+        "blocks.3.no_rot": {"format": "int8_tensorwise", "convrot": false},
+        "blocks.3.bad_entry": "not-an-object",
+        "override_me": {"format": "int8_tensorwise", "convrot": false}
+      }
+    })";
+    const TensorBuf override_cq =
+        u8_buf("override_me.comfy_quant", R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256})");
+    const std::vector<std::pair<std::string, TensorView>> views{
+        {override_cq.name,
+         TensorView{override_cq.dtype, override_cq.shape, override_cq.bytes.data(), override_cq.bytes.size()}},
+    };
+    const std::vector<std::pair<std::string, std::string>> meta{{"_quantization_metadata", qmeta}};
+    write_safetensors(p, views, meta);
+    const Safetensors st(p);
+
+    require(quant::has_comfy_quant(st, "blocks.0.attn.qkv_proj"), "metadata exact key");
+    require(quant::has_comfy_quant(st, "model.diffusion_model.blocks.0.attn.qkv_proj"),
+            "metadata strips model.diffusion_model.");
+    require(quant::has_comfy_quant(st, "diffusion_model.blocks.0.attn.qkv_proj"), "metadata strips diffusion_model.");
+    require(quant::has_comfy_quant(st, "blocks.1.attn.qkv_proj"),
+            "metadata reverse matches model.diffusion_model. key");
+    require(quant::has_comfy_quant(st, "blocks.2.attn.qkv_proj"), "metadata reverse matches diffusion_model. key");
+    require(!quant::has_comfy_quant(st, "blocks.99.attn.qkv_proj"), "metadata missing key");
+
+    require(quant::read_int8_convrot_groupsize(st, "model.diffusion_model.blocks.0.attn.qkv_proj", 2560) == 256,
+            "metadata fallback groupsize=256");
+    require(quant::read_int8_convrot_groupsize(st, "diffusion_model.blocks.0.attn.qkv_proj", 2560) == 256,
+            "diffusion_model. prefix fallback groupsize=256");
+    require(quant::read_int8_convrot_groupsize(st, "blocks.1.attn.qkv_proj", 2688) == 64,
+            "reverse prefix lookup groupsize=64");
+    quant::verify_convrot_256(st, "model.diffusion_model.blocks.0.attn.qkv_proj", 2560);
+
+    const auto nv_spec = quant::read_comfy_quant_spec(st, "blocks.2.attn.qkv_proj");
+    require(nv_spec.has_value() && nv_spec->format == "nvfp4" && !nv_spec->convrot.has_value(),
+            "read_comfy_quant_spec exposes nvfp4 format from metadata");
+
+    require(quant::read_int8_convrot_groupsize(st, "override_me", 2560) == 256,
+            ".comfy_quant tensor takes precedence over _quantization_metadata");
+    require(!error_of([&] { (void)quant::read_int8_convrot_groupsize(st, "blocks.99.attn.qkv_proj", 2560); }).empty(),
+            "missing tensor and metadata fails");
+    require(error_of([&] { quant::verify_convrot_256(st, "blocks.3.bad_w4a8", 256); }).find("asym_w4a8_int8") !=
+                std::string::npos,
+            "metadata asym_w4a8_int8 fails closed");
+    require(!error_of([&] { quant::verify_convrot_256(st, "blocks.3.no_rot", 256); }).empty(),
+            "metadata convrot=false fails verify_convrot_256");
+    require(!error_of([&] { (void)quant::has_comfy_quant(st, "blocks.3.bad_entry"); }).empty(),
+            "non-object metadata layer entry fails closed");
+  }
+
+  for (const std::pair<const char*, const char*>& bad_case : {
+           std::pair{"empty_qmeta.safetensors", ""},
+           std::pair{"bad_json_qmeta.safetensors", "{not json"},
+           std::pair{"no_layers_qmeta.safetensors", R"({"format_version":"1.0"})"},
+           std::pair{"bad_layers_qmeta.safetensors", R"({"layers":[1,2,3]})"},
+       }) {
+    const fs::path p = td.dir / bad_case.first;
+    const std::vector<std::pair<std::string, TensorView>> empty_views;
+    const std::vector<std::pair<std::string, std::string>> bad_meta{{"_quantization_metadata", bad_case.second}};
+    write_safetensors(p, empty_views, bad_meta);
+    const Safetensors st(p);
+    require(!error_of([&] { (void)quant::has_comfy_quant(st, "blocks.0.attn.qkv_proj"); }).empty(),
+            std::string("malformed _quantization_metadata must fail closed in has_comfy_quant: ") + bad_case.first);
+    require(!error_of([&] { (void)quant::read_int8_convrot_groupsize(st, "blocks.0.attn.qkv_proj", 256); }).empty(),
+            std::string("malformed _quantization_metadata must fail closed in read_int8_convrot_groupsize: ") +
+                bad_case.first);
+  }
 }
 
 }

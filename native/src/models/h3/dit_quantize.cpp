@@ -277,13 +277,11 @@ LayerPayload inspect_w4a4_layer(const Safetensors& file, const std::filesystem::
 
 LayerPayload inspect_nvfp4_layer(const Safetensors& file, const std::filesystem::path& path, const std::string& pfx,
                                  const quant::LinearSpec& sp) {
-  if (file.has(pfx + ".comfy_quant")) {
-    const TensorView& cq = file.at(pfx + ".comfy_quant");
-    if (std::string_view(reinterpret_cast<const char*>(cq.data), cq.bytes).find("nvfp4") != std::string_view::npos) {
-      throw std::runtime_error(path.string() + ": unsupported ComfyUI NVFP4 checkpoint (" + pfx +
-                               ".comfy_quant uses CUTLASS 128x4 swizzled scales; export linear ModelOpt scales via "
-                               "`tela quantize --format nvfp4`)");
-    }
+  if (const auto spec = quant::read_comfy_quant_spec(file, pfx);
+      spec && spec->format.find("nvfp4") != std::string::npos) {
+    throw std::runtime_error(path.string() + ": unsupported ComfyUI NVFP4 checkpoint (" + spec->source +
+                             " uses CUTLASS 128x4 swizzled scales; export linear ModelOpt scales via "
+                             "`tela quantize --format nvfp4`)");
   }
   const TensorView& w = expect_tensor(file, pfx + ".weight", Dtype::u8, {sp.rows, sp.cols / 2});
   const TensorView& ws =
@@ -315,7 +313,7 @@ std::optional<std::string> find_int8_prefix(const Safetensors& file, std::string
   for (std::string_view root : std::array<std::string_view, 3>{detail::root, quant_root, ""}) {
     const std::string pfx = std::string(root) + key;
     if (file.has(pfx + ".weight") && file.at(pfx + ".weight").dtype == Dtype::i8 && file.has(pfx + ".weight_scale") &&
-        file.has(pfx + ".comfy_quant"))
+        quant::has_comfy_quant(file, pfx))
       return pfx;
   }
   return std::nullopt;

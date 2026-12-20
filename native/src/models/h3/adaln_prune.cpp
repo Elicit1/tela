@@ -338,7 +338,7 @@ AdalnLayerInfo inspect_adaln_layer(const Safetensors& file, const std::filesyste
     std::vector<float>& sc = scales_out ? *scales_out : local_scales;
     sc.resize(static_cast<std::size_t>(rows));
     quant::read_int8_row_scales(file, tensor_prefix, rows, sc.data());
-    if (file.has(pfx + ".comfy_quant")) {
+    if (quant::has_comfy_quant(file, tensor_prefix)) {
       convrot_gs = quant::read_int8_convrot_groupsize(file, tensor_prefix, k_time_out_dim);
     }
   } else {
