@@ -39,7 +39,8 @@ class SpillSession {
   static constexpr std::size_t k_min_shard_bytes = std::size_t(64) << 20;
   static constexpr std::size_t k_max_shard_bytes = std::size_t(4) << 30;
 
-  explicit SpillSession(const std::filesystem::path& spill_root, std::size_t min_free_bytes = 0);
+  explicit SpillSession(const std::filesystem::path& spill_root, std::size_t min_free_bytes = 0,
+                        bool allow_sparse = true);
   static std::shared_ptr<SpillSession> open(const std::filesystem::path& spill_dir, std::size_t min_free_bytes = 0);
   ~SpillSession() noexcept;
   SpillSession(const SpillSession&) = delete;
@@ -92,6 +93,8 @@ class SpillSession {
   std::atomic<std::size_t> written_bytes_{0};
   std::uint64_t shard_seq_ = 0;
   std::size_t active_writes_ = 0;
+  bool allow_sparse_ = true;
+  bool sparse_supported_ = true;
   bool closed_ = false;
 };
 

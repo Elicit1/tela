@@ -4,6 +4,18 @@
 #include "core/pinned_uploader.h"
 #include "core/spill_file.h"
 
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#elif defined(__linux__)
+#  include <sys/stat.h>
+#endif
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -187,6 +199,258 @@ void test_decommit_and_close_before_unlink() {
   }
   require(wp_a.expired() && wp_b.expired(), "MappedFiles expired before SpillSession unlinked");
   require(!fs::exists(session_dir), "Heap destruction closed MappedFiles before SpillSession unlinked");
+  fs::remove_all(root, ec);
+}
+
+std::uint64_t allocated_disk_bytes(const fs::path& path) {
+#ifdef _WIN32
+  DWORD hi = 0;
+  const DWORD lo = GetCompressedFileSizeW(path.c_str(), &hi);
+  if (lo == INVALID_FILE_SIZE && GetLastError() != NO_ERROR) return 0;
+  return (static_cast<std::uint64_t>(hi) << 32) | lo;
+#elif defined(__linux__)
+  struct stat st {};
+  if (::stat(path.c_str(), &st) != 0) return 0;
+  return static_cast<std::uint64_t>(st.st_blocks) * 512u;
+#else
+  (void)path;
+  return 0;
+#endif
+}
+
+void test_shard_preallocation_is_sparse() {
+  RamBudgetGuard guard;
+  os::set_host_ram_budget_bytes(1);
+
+  const fs::path root = check::disk_scratch("spill_sparse_root");
+  std::error_code ec;
+  fs::remove_all(root, ec);
+
+  {
+    tela::SpillSession session(root);
+    const std::vector<std::byte> payload = make_pattern(8192, 77);
+    const tela::SpillRange r = session.write_host(payload.data(), payload.size());
+    require(r.file != nullptr, "sparse spill write returns MappedFile");
+    const fs::path shard = session.dir() / "shard_0.spill";
+    require(fs::exists(shard), "shard file exists");
+    const std::uint64_t logical = fs::file_size(shard, ec);
+    require(logical >= tela::SpillSession::k_min_shard_bytes, "shard keeps its logical capacity");
+    const std::uint64_t allocated = allocated_disk_bytes(shard);
+    if (allocated > 0)
+      require(allocated < logical / 4, "sparse preallocated shard allocates far less than its logical size");
+  }
+  fs::remove_all(root, ec);
+}
+
+void test_lazy_zero_spill_when_all_borrowed() {
+  RamBudgetGuard guard;
+  os::set_host_ram_budget_bytes(1);
+
+  const fs::path root = check::scratch("spill_lazy_zero_root");
+  const fs::path src_path = check::scratch("spill_lazy_zero_src.bin");
+  std::error_code ec;
+  fs::remove_all(root, ec);
+  fs::remove(src_path, ec);
+  fs::create_directories(root, ec);
+
+  constexpr std::size_t k_chunk = 16384;
+  constexpr std::size_t k_total = 3 * k_chunk;
+  const std::vector<std::byte> src_bytes = make_pattern(k_total, 137);
+  {
+    std::FILE* fp = os::open_file_write(src_path);
+    require(fp != nullptr, "open lazy-zero source file");
+    require(std::fwrite(src_bytes.data(), 1, src_bytes.size(), fp) == src_bytes.size(), "write lazy-zero source");
+    std::fclose(fp);
+  }
+
+  auto src_file = std::make_shared<os::MappedFile>(src_path);
+  tela::Heap heap;
+  heap.set_spill_dir(root);
+  heap.reserve_host(k_total);
+  heap.borrow_range(2 * k_chunk, k_chunk, src_file, 2 * k_chunk);
+  heap.borrow_range(0, k_chunk, src_file, 0);
+  heap.borrow_range(k_chunk, k_chunk, src_file, k_chunk);
+
+  require(heap.borrowed_bytes() == k_total, "all weight ranges borrowed");
+  require(heap.spill_bytes() == 0, "zero spill_bytes when all ranges borrowed");
+  require(heap.spill_session() == nullptr, "no spill session opened on borrow");
+
+  std::byte dummy{};
+  heap.spill_device_range(0, 0, &dummy, nullptr);
+  heap.spill_device_range(0, k_total, &dummy, nullptr);
+  heap.spill_device_range(k_chunk, k_chunk, &dummy, nullptr);
+
+  require(heap.spill_session() == nullptr, "spill_device_range opens zero sessions when all bytes borrowed");
+  require(heap.spill_bytes() == 0, "spill_bytes stays zero after fully-borrowed spill_device_range");
+  require(heap.borrowed_bytes() == k_total, "borrowed_bytes unchanged");
+
+  std::size_t entries = 0;
+  for (const auto& entry : fs::recursive_directory_iterator(root, ec)) {
+    (void)entry;
+    ++entries;
+  }
+  require(entries == 0, "zero spill dirs or shards created when zero bytes spill");
+
+  require(!check::error_of([&] { heap.spill_device_range(0, 4096, nullptr, nullptr); }).empty(),
+          "null src_dev still throws");
+  require(!check::error_of([&] { heap.spill_device_range(k_total, 4096, &dummy, nullptr); }).empty(),
+          "out-of-range spill_device_range still throws");
+
+  heap.reset();
+  src_file.reset();
+  fs::remove_all(root, ec);
+  fs::remove(src_path, ec);
+}
+
+void test_non_sparse_fallback_and_bounds() {
+  const fs::path root = check::scratch("spill_non_sparse_root");
+  const fs::path dw_path = check::scratch("spill_non_sparse_dw.bin");
+  std::error_code ec;
+  fs::remove_all(root, ec);
+  fs::remove(dw_path, ec);
+
+  {
+    constexpr std::size_t k_cap = 8192;
+    os::DirectWriter writer(dw_path, k_cap, false);
+    require(!writer.is_sparse(), "DirectWriter(allow_sparse=false) reports non-sparse");
+    require(fs::file_size(dw_path, ec) == k_cap, "non-sparse DirectWriter sizes file to exact capacity");
+
+    const std::vector<std::byte> a = make_pattern(4096, 51);
+    const std::vector<std::byte> b = make_pattern(1234, 52);
+    writer.write_at(0, a.data(), a.size());
+    writer.write_at(4096, b.data(), b.size());
+    writer.flush_range(0, k_cap);
+
+    const std::vector<std::byte> over = make_pattern(4097, 53);
+    require(!check::error_of([&] { writer.write_at(4096, over.data(), over.size()); }).empty(),
+            "DirectWriter rejects aligned overflow past capacity");
+    require(!check::error_of([&] { writer.write_at(k_cap, a.data(), a.size()); }).empty(),
+            "DirectWriter rejects write at capacity");
+    require(!check::error_of([&] { writer.write_at(128, a.data(), a.size()); }).empty(),
+            "DirectWriter rejects unaligned offset");
+    require(!check::error_of([&] { writer.write_at(0, nullptr, 4096); }).empty(),
+            "DirectWriter rejects null source");
+    require(!check::error_of([&] { writer.write_at(0, a.data(), std::numeric_limits<std::size_t>::max()); }).empty(),
+            "DirectWriter rejects SIZE_MAX overflow");
+    require(fs::file_size(dw_path, ec) == k_cap, "rejected writes never grow file beyond capacity");
+
+    os::MappedFile mf(dw_path);
+    require(mf.size() == k_cap, "mapped non-sparse file matches exact capacity");
+    require(std::memcmp(mf.data(), a.data(), a.size()) == 0, "first non-sparse chunk matches");
+    require(std::memcmp(mf.data() + 4096, b.data(), b.size()) == 0, "second non-sparse chunk matches");
+  }
+  fs::remove(dw_path, ec);
+
+  {
+    tela::SpillSession session(root, 0, false);
+    const std::vector<std::size_t> sizes = {13579, 5000, 200000};
+    const std::vector<std::size_t> aligned = {16384, 8192, 200704};
+    std::vector<std::vector<std::byte>> payloads;
+    std::vector<tela::SpillRange> ranges;
+    std::size_t total_logical = 0;
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+      payloads.push_back(make_pattern(sizes[i], static_cast<std::uint32_t>(60 + i)));
+      ranges.push_back(session.write_host(payloads.back().data(), payloads.back().size()));
+      total_logical += sizes[i];
+      const fs::path shard = session.dir() / ("shard_" + std::to_string(i) + ".spill");
+      require(fs::exists(shard), "non-sparse fallback creates exact-sized shard");
+      require(fs::file_size(shard, ec) == aligned[i], "non-sparse fallback caps shard at exact aligned size");
+    }
+    require(session.written_bytes() == total_logical, "non-sparse written_bytes tracks logical sum");
+
+    tela::PinnedUploader loader("non_sparse_read", std::size_t(1) << 20, 2);
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+      require(ranges[i].file_offset == 0 && ranges[i].bytes == sizes[i], "non-sparse range metadata");
+      require(std::memcmp(ranges[i].file->data(), payloads[i].data(), sizes[i]) == 0, "mmap readback matches");
+      std::vector<std::byte> got(sizes[i]);
+      loader.read_host(got.data(), ranges[i].source());
+      require(std::memcmp(got.data(), payloads[i].data(), sizes[i]) == 0, "PinnedUploader readback matches");
+    }
+  }
+  fs::remove_all(root, ec);
+}
+
+void test_sparse_hole_write_read_integrity() {
+  RamBudgetGuard guard;
+  os::set_host_ram_budget_bytes(1);
+
+  const fs::path root = check::disk_scratch("spill_holes_root");
+  std::error_code ec;
+  fs::remove_all(root, ec);
+  fs::create_directories(root, ec);
+
+  tela::PinnedUploader loader("sparse_holes_read", std::size_t(1) << 20, 2);
+
+  {
+    constexpr std::size_t k_cap = std::size_t(64) << 20;
+    const fs::path hole_file = root / "holes.spill";
+    os::DirectWriter writer(hole_file, k_cap, true);
+    auto mf = std::make_shared<os::MappedFile>(hole_file);
+
+    struct Chunk {
+      std::size_t offset;
+      std::vector<std::byte> data;
+    };
+    const std::vector<Chunk> chunks = {
+        {0, make_pattern(13579, 81)},
+        {std::size_t(4) << 20, make_pattern(16384, 82)},
+        {std::size_t(16) << 20, make_pattern(65537, 83)},
+        {k_cap - 8192, make_pattern(8192, 84)},
+    };
+    for (const Chunk& c : chunks) {
+      writer.write_at(c.offset, c.data.data(), c.data.size());
+      writer.flush_range(c.offset, (c.data.size() + 4095) & ~std::size_t(4095));
+    }
+
+    for (const Chunk& c : chunks) {
+      require(std::memcmp(mf->data() + c.offset, c.data.data(), c.data.size()) == 0,
+              "mmap readback across sparse holes matches");
+      std::vector<std::byte> got(c.data.size());
+      const tela::ByteSource src{mf->data() + c.offset, c.data.size(), mf.get(), c.offset};
+      loader.read_host(got.data(), src);
+      require(std::memcmp(got.data(), c.data.data(), c.data.size()) == 0,
+              "PinnedUploader readback across sparse holes matches");
+    }
+
+    const std::vector<std::pair<std::size_t, std::size_t>> holes = {
+        {16384, 32768},
+        {(std::size_t(4) << 20) + 16384, 65536},
+        {(std::size_t(16) << 20) + 131072, 65536},
+        {k_cap - 65536, 40960},
+    };
+    for (const auto& [off, len] : holes) {
+      const bool mmap_zero = std::all_of(mf->data() + off, mf->data() + off + len,
+                                         [](std::byte b) { return b == std::byte{0}; });
+      require(mmap_zero, "unwritten sparse hole reads back as zeros via mmap");
+      std::vector<std::byte> got(len, std::byte{0xff});
+      const tela::ByteSource src{mf->data() + off, len, mf.get(), off};
+      loader.read_host(got.data(), src);
+      const bool read_zero = std::all_of(got.begin(), got.end(), [](std::byte b) { return b == std::byte{0}; });
+      require(read_zero, "unwritten sparse hole reads back as zeros via PinnedUploader");
+    }
+
+    const std::uint64_t allocated = allocated_disk_bytes(hole_file);
+    if (allocated > 0) require(allocated < k_cap / 4, "sparse holes keep disk allocation far below logical size");
+  }
+
+  {
+    tela::SpillSession session(root);
+    const std::vector<std::size_t> sizes = {13, 4095, 4096, 4097, 131073};
+    std::vector<std::vector<std::byte>> payloads;
+    std::vector<tela::SpillRange> ranges;
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+      payloads.push_back(make_pattern(sizes[i], static_cast<std::uint32_t>(90 + i)));
+      ranges.push_back(session.write_host(payloads.back().data(), payloads.back().size()));
+    }
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+      require(std::memcmp(ranges[i].file->data() + ranges[i].file_offset, payloads[i].data(), sizes[i]) == 0,
+              "sharded unaligned chunk mmap readback matches");
+      std::vector<std::byte> got(sizes[i]);
+      loader.read_host(got.data(), ranges[i].source());
+      require(std::memcmp(got.data(), payloads[i].data(), sizes[i]) == 0,
+              "sharded unaligned chunk PinnedUploader readback matches");
+    }
+  }
   fs::remove_all(root, ec);
 }
 
@@ -534,6 +798,10 @@ int main(int argc, char** argv) {
     test_alignment_and_lifecycle();
     test_o_direct_bypasses_page_cache();
     test_decommit_and_close_before_unlink();
+    test_shard_preallocation_is_sparse();
+    test_lazy_zero_spill_when_all_borrowed();
+    test_non_sparse_fallback_and_bounds();
+    test_sparse_hole_write_read_integrity();
     test_mid_write_failure_and_boundaries();
     test_spill_fd_budget_bound();
     test_failfast_and_stale_sweep();

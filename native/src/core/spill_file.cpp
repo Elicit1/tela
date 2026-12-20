@@ -37,7 +37,8 @@ std::size_t next_shard_capacity(std::size_t shard_index, std::size_t aligned_nee
 
 }
 
-SpillSession::SpillSession(const fs::path& spill_root, std::size_t min_free_bytes) {
+SpillSession::SpillSession(const fs::path& spill_root, std::size_t min_free_bytes, bool allow_sparse)
+    : allow_sparse_(allow_sparse) {
   if (spill_root.empty()) throw std::invalid_argument("SpillSession: empty spill_root");
   std::error_code ec;
   fs::create_directories(spill_root, ec);
@@ -128,21 +129,35 @@ SpillSession::Reservation SpillSession::reserve_span(std::size_t bytes) {
     }
   }
   const std::size_t idx = shards_.size();
-  const std::size_t cap = next_shard_capacity(idx, aligned);
+  std::size_t cap = sparse_supported_ ? next_shard_capacity(idx, aligned) : aligned;
   const fs::path path = dir_ / ("shard_" + std::to_string(shard_seq_++) + ".spill");
   auto shard = std::make_shared<Shard>();
   shard->path = path;
-  shard->capacity = cap;
-  try {
-    shard->writer = os::DirectWriter(path, cap);
-    shard->mapped = std::make_shared<os::MappedFile>(path);
-  } catch (...) {
+  auto reset_shard = [&]() noexcept {
     shard->mapped.reset();
     shard->writer.close();
     std::error_code ec;
     fs::remove(path, ec);
-    throw;
+  };
+  for (;;) {
+    try {
+      shard->writer = os::DirectWriter(path, cap, allow_sparse_);
+      shard->mapped = std::make_shared<os::MappedFile>(path);
+      if (shard->writer.is_sparse() || cap == aligned) {
+        if (!shard->writer.is_sparse()) sparse_supported_ = false;
+        break;
+      }
+    } catch (...) {
+      reset_shard();
+      if (cap == aligned) throw;
+      cap = aligned;
+      continue;
+    }
+    sparse_supported_ = false;
+    reset_shard();
+    cap = aligned;
   }
+  shard->capacity = cap;
   shard->cursor = aligned;
   shards_.push_back(shard);
   ++active_writes_;

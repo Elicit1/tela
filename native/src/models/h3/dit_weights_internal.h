@@ -156,6 +156,21 @@ void load_block_header(const Load& l, int i, Block& block);
 void download_stage_range(const Load& l, std::byte* host_dst, const std::byte* stage_src, std::size_t bytes);
 void save_stage_range(Model& model, const Load& l, std::size_t heap_off, const std::byte* stage_src,
                       std::size_t bytes);
+struct QuantBorrowPlan {
+  bool codes = false, scale = false, lora_up = false, smooth = false, lora_down = false;
+  ByteSource code_src{}, scale_src{}, lora_up_src{}, smooth_src{}, lora_down_src{};
+};
+
+QuantBorrowPlan plan_quant_borrow(bool enable, const Safetensors* src_file, linear::Format format,
+                                  std::span<const std::byte> weight, std::span<const std::byte> scale,
+                                  std::span<const std::byte> lora_up, std::span<const std::byte> smooth,
+                                  std::span<const std::byte> lora_down);
+void apply_quant_borrows(std::size_t block_offset, std::uintptr_t stage_base, std::size_t layer_intra,
+                         std::size_t layer_bytes, const linear::Weight& out, std::size_t code_bytes,
+                         const QuantBorrowPlan& borrow, bool codes_via_host_copy,
+                         const std::shared_ptr<const Safetensors>& src_owner, Heap* heap,
+                         std::vector<std::pair<std::size_t, std::size_t>>& d2h_ranges);
+
 void finish_block(Model& model, Load& l, int i, std::byte* stage_buf);
 std::size_t load_arena_floor_bytes(const Model& model);
 bool heap_contains(const Heap& heap, const void* ptr, std::size_t bytes, std::size_t& out_off) noexcept;
@@ -200,10 +215,7 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
   const bool borrow_non_resident =
       (resident < block_count) && os::MappedFile::prefers_file_backed_tail(non_res_bytes);
   const bool spill_non_resident = (non_res_bytes > 0 && os::prefers_nvme_spill(non_res_bytes));
-  if (spill_non_resident) {
-    if (!l.spill_dir.empty()) model.heap.set_spill_dir(l.spill_dir);
-    if (!host_direct_non_resident) (void)model.heap.ensure_spill_session(non_res_bytes);
-  }
+  if (!l.spill_dir.empty()) model.heap.set_spill_dir(l.spill_dir);
   on_plan_fn(resident);
   std::byte* stage_buf = nullptr;
   std::vector<HostCopy> host_copies;

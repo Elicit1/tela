@@ -346,7 +346,7 @@ std::vector<LayerPayload> inspect_layers(QuantConfig& cfg, const Safetensors& fi
 linear::Weight upload_layer(detail::Load& l, const Safetensors* src_file, const QuantConfig& cfg,
                             const quant::LinearSpec& sp, const LayerPayload& p, const StagingBufs& stage, void* out_mem,
                             std::vector<HostCopy>* host_copies = nullptr, std::byte* host_blk = nullptr,
-                            std::uintptr_t stage_base = 0, bool borrow_codes = false) {
+                            std::uintptr_t stage_base = 0, const detail::QuantBorrowPlan& borrow = {}) {
   auto slice = [&](std::span<const std::byte> span) {
     return src_file ? src_file->slice(span.data(), span.size())
                     : ByteSource{span.data(), span.size(), nullptr, 0};
@@ -354,7 +354,7 @@ linear::Weight upload_layer(detail::Load& l, const Safetensors* src_file, const 
   std::vector<DevCopy> batch;
   batch.reserve(6);
   auto enqueue_codes = [&](void* dst_codes) {
-    if (borrow_codes) return;
+    if (borrow.codes) return;
     if (host_copies && host_blk) {
       const std::size_t codes_intra = reinterpret_cast<std::uintptr_t>(dst_codes) - stage_base;
       host_copies->push_back({host_blk + codes_intra, slice(p.weight)});
@@ -366,19 +366,23 @@ linear::Weight upload_layer(detail::Load& l, const Safetensors* src_file, const 
   if (p.format == linear::Format::int8) {
     linear::Weight out = detail::wrap_weight(out_mem, linear::Format::int8, sp.rows, sp.cols);
     enqueue_codes(out.codes);
-    batch.push_back({out.scale, slice(p.scale)});
+    if (!borrow.scale) batch.push_back({out.scale, slice(p.scale)});
     detail::upload_batch(l, batch);
     return out;
   }
   if (p.format == linear::Format::int4) {
     linear::Weight out = linear::int4::place_weight(out_mem, sp.rows, sp.cols, p.rank, p.group_size);
     enqueue_codes(out.codes);
-    batch.push_back({const_cast<bf16*>(out.lora_up), slice(p.lora_up)});
+    if (!borrow.lora_up) batch.push_back({const_cast<bf16*>(out.lora_up), slice(p.lora_up)});
     batch.push_back({stage.d_ws, slice(p.scale)});
-    batch.push_back({stage.d_ld, slice(p.lora_down)});
-    batch.push_back({stage.d_sm, slice(p.smooth)});
+    const bool skip_lora_down = borrow.lora_down && p.smooth.empty();
+    if (!skip_lora_down) {
+      batch.push_back({stage.d_ld, slice(p.lora_down)});
+      batch.push_back({stage.d_sm, slice(p.smooth)});
+    }
     detail::upload_batch(l, batch);
-    linear::int4::prepare_weight(static_cast<const __half*>(stage.d_ws), stage.d_ld, stage.d_sm, out, l.stream);
+    linear::int4::prepare_weight(static_cast<const __half*>(stage.d_ws), skip_lora_down ? nullptr : stage.d_ld,
+                                 skip_lora_down ? nullptr : stage.d_sm, out, l.stream);
     return out;
   }
   const bool has_sm = !p.smooth.empty();
@@ -386,15 +390,17 @@ linear::Weight upload_layer(detail::Load& l, const Safetensors* src_file, const 
   enqueue_codes(out.codes);
   batch.push_back({stage.d_ws, slice(p.scale)});
   batch.push_back({out.scale, slice(p.scale2)});
-  if (has_sm) batch.push_back({const_cast<bf16*>(out.smooth_scale), slice(p.smooth)});
+  if (has_sm && (!borrow.smooth || p.rank > 0))
+    batch.push_back({const_cast<bf16*>(out.smooth_scale), slice(p.smooth)});
+  const bool skip_lora_down = p.rank > 0 && borrow.lora_down && !has_sm;
   if (p.rank > 0) {
-    batch.push_back({const_cast<bf16*>(out.lora_up), slice(p.lora_up)});
-    batch.push_back({stage.d_ld, slice(p.lora_down)});
+    if (!borrow.lora_up) batch.push_back({const_cast<bf16*>(out.lora_up), slice(p.lora_up)});
+    if (!skip_lora_down) batch.push_back({stage.d_ld, slice(p.lora_down)});
   }
   detail::upload_batch(l, batch);
   linear::nvfp4::pack_weight_scales(static_cast<const std::uint8_t*>(stage.d_ws),
                                     const_cast<std::uint8_t*>(out.block_scale), sp.rows, sp.cols, l.stream);
-  if (p.rank > 0) {
+  if (p.rank > 0 && !skip_lora_down) {
     linear::nvfp4::fold_smooth_lora_down(stage.d_ld, out.smooth_scale, const_cast<bf16*>(out.lora_down), p.rank, sp.cols,
                                          l.stream);
   }
@@ -810,24 +816,21 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l,
         }
         const std::size_t lbytes = layer_weight_bytes(specs[idx], v.format, v.rank, v.group_size, !v.smooth.empty());
         void* out_mem = l.alloc(lbytes);
-        const ByteSource code_src = src_owner->slice(v.weight.data(), v.weight.size());
-        const bool borrow_codes = l.block_stage && l.block_borrow && code_src.file != nullptr;
-        std::byte* host_blk = (l.block_stage && !borrow_codes) ? model.heap.host_mut_at(model.weights.block_offset[i]) : nullptr;
         const std::uintptr_t stage_base = l.block_stage ? reinterpret_cast<std::uintptr_t>(l.block_stage) : 0;
+        const detail::QuantBorrowPlan borrow = detail::plan_quant_borrow(
+            l.block_stage && l.block_borrow, src_owner.get(), v.format, v.weight, v.scale, v.lora_up, v.smooth,
+            v.lora_down);
+        const bool borrow_codes = borrow.codes;
+        std::byte* host_blk =
+            (l.block_stage && !borrow_codes) ? model.heap.host_mut_at(model.weights.block_offset[i]) : nullptr;
         const linear::Weight out =
             upload_layer(l, src_owner.get(), cfg, specs[idx], v, stage, out_mem,
-                         (l.block_stage && !borrow_codes) ? &host_copies : nullptr, host_blk, stage_base, borrow_codes);
+                         (l.block_stage && !borrow_codes) ? &host_copies : nullptr, host_blk, stage_base, borrow);
         if (l.block_stage) {
           const std::size_t layer_intra = reinterpret_cast<std::uintptr_t>(out_mem) - stage_base;
-          const std::size_t codes_intra = reinterpret_cast<std::uintptr_t>(out.codes) - stage_base;
-          const std::size_t codes_end = codes_intra + v.weight.size();
-          const std::size_t layer_end = layer_intra + lbytes;
-          if (borrow_codes) {
-            model.heap.borrow_range(model.weights.block_offset[i] + codes_intra, v.weight.size(),
-                                    {src_owner, code_src.file}, code_src.offset_bytes);
-          }
-          if (codes_intra > layer_intra) d2h_ranges.push_back({layer_intra, codes_intra - layer_intra});
-          if (layer_end > codes_end) d2h_ranges.push_back({codes_end, layer_end - codes_end});
+          detail::apply_quant_borrows(model.weights.block_offset[i], stage_base, layer_intra, lbytes, out,
+                                      v.weight.size(), borrow, host_blk != nullptr, src_owner, &model.heap,
+                                      d2h_ranges);
         }
         return out;
       },
@@ -1039,6 +1042,64 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
 }
 
 namespace detail {
+
+QuantBorrowPlan plan_quant_borrow(bool enable, const Safetensors* src_file, linear::Format format,
+                                  std::span<const std::byte> weight, std::span<const std::byte> scale,
+                                  std::span<const std::byte> lora_up, std::span<const std::byte> smooth,
+                                  std::span<const std::byte> lora_down) {
+  QuantBorrowPlan borrow;
+  if (!enable || !src_file) return borrow;
+  auto take = [&](std::span<const std::byte> span, ByteSource& src) {
+    if (span.empty()) return false;
+    src = src_file->slice(span.data(), span.size());
+    return src.file != nullptr && src.bytes == span.size();
+  };
+  if (!take(weight, borrow.code_src)) return borrow;
+  borrow.codes = true;
+  if (format == linear::Format::int8) {
+    borrow.scale = take(scale, borrow.scale_src);
+  } else if (format == linear::Format::int4 || format == linear::Format::nvfp4) {
+    borrow.lora_up = take(lora_up, borrow.lora_up_src);
+    borrow.smooth = take(smooth, borrow.smooth_src);
+    if (smooth.empty()) borrow.lora_down = take(lora_down, borrow.lora_down_src);
+  }
+  return borrow;
+}
+
+void apply_quant_borrows(std::size_t block_offset, std::uintptr_t stage_base, std::size_t layer_intra,
+                         std::size_t layer_bytes, const linear::Weight& out, std::size_t code_bytes,
+                         const QuantBorrowPlan& borrow, bool codes_via_host_copy,
+                         const std::shared_ptr<const Safetensors>& src_owner, Heap* heap,
+                         std::vector<std::pair<std::size_t, std::size_t>>& d2h_ranges) {
+  std::vector<std::pair<std::size_t, std::size_t>> excluded;
+  excluded.reserve(5);
+  auto add_borrow = [&](const void* dst, const ByteSource& src) {
+    if (!src.file || !dst || src.bytes == 0) return;
+    const std::size_t intra = reinterpret_cast<std::uintptr_t>(dst) - stage_base;
+    if (heap) heap->borrow_range(block_offset + intra, src.bytes, {src_owner, src.file}, src.offset_bytes);
+    excluded.push_back({intra - layer_intra, intra - layer_intra + src.bytes});
+  };
+  if (borrow.codes) {
+    add_borrow(out.codes, borrow.code_src);
+  } else if (codes_via_host_copy && out.codes && code_bytes > 0) {
+    const std::size_t intra = reinterpret_cast<std::uintptr_t>(out.codes) - stage_base;
+    excluded.push_back({intra - layer_intra, intra - layer_intra + code_bytes});
+  }
+  if (borrow.scale) add_borrow(out.scale, borrow.scale_src);
+  if (borrow.lora_up) add_borrow(out.lora_up, borrow.lora_up_src);
+  if (borrow.smooth) add_borrow(out.smooth_scale, borrow.smooth_src);
+  if (borrow.lora_down) add_borrow(out.lora_down, borrow.lora_down_src);
+  std::sort(excluded.begin(), excluded.end());
+  std::size_t cursor = layer_intra;
+  const std::size_t layer_end = layer_intra + layer_bytes;
+  for (const auto& [lo, hi] : excluded) {
+    const std::size_t abs_lo = layer_intra + lo;
+    const std::size_t abs_hi = layer_intra + hi;
+    if (abs_lo > cursor) d2h_ranges.push_back({cursor, abs_lo - cursor});
+    cursor = std::max(cursor, abs_hi);
+  }
+  if (layer_end > cursor) d2h_ranges.push_back({cursor, layer_end - cursor});
+}
 
 HessianSource HessianSource::open(const std::filesystem::path& dir) {
   namespace fs = std::filesystem;

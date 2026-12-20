@@ -259,7 +259,7 @@ class DirectWriter {
   static constexpr std::size_t k_align_bytes = 4096;
 
   DirectWriter() noexcept = default;
-  DirectWriter(const std::filesystem::path& path, std::size_t preallocate_bytes);
+  DirectWriter(const std::filesystem::path& path, std::size_t preallocate_bytes, bool allow_sparse = true);
   ~DirectWriter() noexcept;
   DirectWriter(const DirectWriter&) = delete;
   DirectWriter& operator=(const DirectWriter&) = delete;
@@ -270,6 +270,7 @@ class DirectWriter {
   void flush_range(std::size_t aligned_offset, std::size_t aligned_bytes) noexcept;
   void close() noexcept;
   bool is_direct() const noexcept { return is_direct_.load(std::memory_order_acquire); }
+  bool is_sparse() const noexcept { return is_sparse_; }
 
  private:
   void pwrite_aligned(std::size_t aligned_offset, const void* aligned_buf, std::size_t aligned_bytes);
@@ -280,7 +281,9 @@ class DirectWriter {
 #else
   int fd_ = -1;
 #endif
+  std::size_t capacity_bytes_ = 0;
   std::atomic<bool> is_direct_{false};
+  bool is_sparse_ = false;
 };
 void atomic_replace(const std::filesystem::path& tmp, const std::filesystem::path& final_path, bool accept_existing_on_race = false);
 const char* cuda_driver_library_name() noexcept;

@@ -571,23 +571,45 @@ void Heap::borrow_range(std::size_t offset, std::size_t bytes, std::shared_ptr<c
 void Heap::spill_device_range(std::size_t offset, std::size_t bytes, const void* src_dev, cudaStream_t stream) {
   if (bytes == 0) return;
   if (!src_dev) throw std::invalid_argument("Heap::spill_device_range: null device pointer");
-  if (offset > used_ || bytes > used_ - offset)
+  const std::size_t limit = used_ > 0 ? used_ : host_reserved_;
+  if (offset > limit || bytes > limit - offset)
     throw std::out_of_range("Heap::spill_device_range: range exceeds heap");
-  SpillSession& session = ensure_spill_session(bytes);
-  ensure_host(used_, k_no_tail);
+  std::vector<std::pair<std::size_t, std::size_t>> unborrowed;
+  std::size_t unborrowed_bytes = 0;
+  const std::size_t end = offset + bytes;
+  std::size_t cursor = offset;
+  for (const Borrowed& span : borrowed_) {
+    if (span.offset >= end) break;
+    const std::size_t from = std::max(cursor, span.offset);
+    const std::size_t to = std::min(end, span.offset + span.bytes);
+    if (from >= to) continue;
+    if (cursor < from) {
+      unborrowed.push_back({cursor - offset, from - cursor});
+      unborrowed_bytes += from - cursor;
+    }
+    cursor = to;
+  }
+  if (cursor < end) {
+    unborrowed.push_back({cursor - offset, end - cursor});
+    unborrowed_bytes += end - cursor;
+  }
+  if (unborrowed_bytes == 0) {
+    if (host_) host_->decommit(offset, bytes);
+    return;
+  }
+  SpillSession& session = ensure_spill_session(unborrowed_bytes);
+  ensure_host(limit, k_no_tail);
   if (!uploader_) uploader_ = std::make_unique<PinnedUploader>("heap_spill");
-  const std::vector<Copy> spans = sources(offset, bytes);
   const auto* base_dev = static_cast<const std::byte*>(src_dev);
   struct StagedSpan {
     std::size_t abs_off;
     SpillRange range;
   };
   std::vector<StagedSpan> staged;
-  staged.reserve(spans.size());
-  for (const Copy& span : spans) {
-    if (span.file || span.bytes == 0) continue;
-    SpillRange spilled = session.write_device(base_dev + span.offset, span.bytes, stream, *uploader_);
-    staged.push_back({offset + span.offset, std::move(spilled)});
+  staged.reserve(unborrowed.size());
+  for (const auto& [rel_off, span_bytes] : unborrowed) {
+    SpillRange spilled = session.write_device(base_dev + rel_off, span_bytes, stream, *uploader_);
+    staged.push_back({offset + rel_off, std::move(spilled)});
   }
   borrowed_.reserve(borrowed_.size() + staged.size());
   for (StagedSpan& s : staged) {
