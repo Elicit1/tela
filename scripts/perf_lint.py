@@ -10,8 +10,8 @@ from __future__ import annotations
 import argparse
 import re
 import sys
-from collections import Counter
-from pathlib import Path
+from collections import Counter, deque
+from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,6 +33,13 @@ PIN_DIRS = (
 DIT_FILE_RE = re.compile(r"^native/src/models/[^/]+/dit")
 DIT_PREFIXES = ("native/src/models/common/", "native/src/nn/")
 LAYER_BOUNDARY_DIRS = ("native/src/kernels/", "native/src/nn/")
+MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {}
+PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST: dict[str, int] = {
+    "native/src/kernels/attn/fp4_dense_120a.cu": 2,
+    "native/src/kernels/linear/nvfp4_gemm_120a.cu": 3,
+    "native/src/kernels/linear/nvfp4_quant_120a.cu": 8,
+    "native/src/lora/branch.cu": 2,
+}
 MODEL_NON_EXEC_FILE_RE = re.compile(
     r"^(?:.*_)?(?:weights|options|config|prompt_format|tokens|window|lora_policy)\.cpp$"
 )
@@ -112,7 +119,44 @@ NULL_STREAM_ARG_RE = re.compile(
 HOT_EVENT_SYNC_RE = re.compile(r"\bcudaEventSynchronize\s*\(")
 HOT_DOT_SYNC_RE = re.compile(r"(?<!\.)\.\s*sync(?:_nothrow)?\s*\(")
 PDL_WAIT_RE = re.compile(r"\bpdl_wait(?:_fenced)?\s*\(|griddepcontrol\.wait\b")
-PDL_LAUNCH_RE = re.compile(r"\bpdl_launch\s*\(")
+PDL_LAUNCH_RE = re.compile(r"\b(pdl_launch|launch_pdl)\s*\(")
+PDL_NONCOHERENT_LDG_RE = re.compile(r"\b(__ldg|load_ro_(?:f32|i32|u32|u4))\s*\(")
+DSMEM_STORE_RE = re.compile(r"\bst\.(?:async\.)?shared::cluster\b")
+CLUSTER_ARRIVE_RELAXED_RE = re.compile(r"\bbarrier\.cluster\.arrive\.relaxed\b")
+SPLITK_RELAXED_DONE_RE = re.compile(
+    r"\batomicAdd\s*\(\s*[^,;\n)]*\b(?:done|split_done|done_ctas)\b"
+)
+SYS_RELEASE_RE = re.compile(
+    r"\b__threadfence_system\s*\(|\bst\.release\.sys\b|\bfence(?:\.sc|\.acq_rel)?\.sys\b|\batom\.[^\s;\"']*\.sys\b"
+)
+SYS_ACQUIRE_RE = re.compile(
+    r"\bld\.acquire\.sys\b|\bfence(?:\.sc|\.acq_rel)?\.sys\b|\batom\.[^\s;\"']*\.sys\b"
+)
+SYS_WEAK_LOAD_RE = re.compile(
+    r"\b(__ldcv|__ldcg|__ldg)\s*\(|\bld\.global\.(?:cv|cg|ca)\b"
+)
+HOST_MAPPED_NAME_RE = re.compile(
+    r"(?:^|_)(?:host|mapped|bell|doorbell|mailbox|pinned)(?:$|_)", re.IGNORECASE
+)
+SYS_ADDR_MEMBER_RE = re.compile(
+    r"&\s*([A-Za-z_]\w*(?:(?:\.|->)[A-Za-z_]\w*)*)\s*->\s*[A-Za-z_]\w*"
+)
+PTR_ALIAS_DECL_RE = re.compile(
+    r"\b(?:const\s+)?(?:volatile\s+)?[A-Za-z_][\w:<>]*\s*\*\s*(?:__restrict__\s+)?([A-Za-z_]\w*)\s*=\s*([^;]+);"
+)
+PLAIN_PTR_STORE_RE = re.compile(
+    r"(?:"
+    r"(?P<arrow>[A-Za-z_]\w*(?:(?:\.|->)[A-Za-z_]\w*)*)\s*->\s*[A-Za-z_]\w*"
+    r"|(?P<subexpr>[A-Za-z_]\w*(?:(?:\.|->)[A-Za-z_]\w*)*)\s*\[[^\]\n;]+\]"
+    r"|\*\s*(?P<deref>[A-Za-z_]\w*(?:(?:\.|->)[A-Za-z_]\w*)*)"
+    r")\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)"
+)
+LOCAL_KERNEL_ALIAS_RE = re.compile(
+    r"\b(?:constexpr\s+)?(?:const\s+)?auto\s+([A-Za-z_]\w*)\s*=\s*&?\s*([A-Za-z_][\w:]*)"
+)
+L2_PERSIST_MEMBER_RE = re.compile(r"\b(?:(?:cuda|gpu|tela)::)?L2PersistPartition\s+([A-Za-z_]\w*)\s*(?:\{\s*\})?\s*;")
+L2_PERSIST_CTOR_RE = re.compile(r"\b(?:(?:cuda|gpu|tela)::)?L2PersistPartition\s*\(\s*[^)\s]")
+L2_APPLY_WINDOW_RE = re.compile(r"\bapply_l2_access_window\s*\(")
 CUDA_QUAL_RE = re.compile(r"\b(__global__|__device__)\b")
 COMMENT_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|(?<![0-9A-Fa-f])\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*[\s\S]*?\*/')
 CALL_IDENT_RE = re.compile(r"\b([A-Za-z_]\w*)\s*(?:<[^;{}()]*>\s*)?\(")
@@ -189,6 +233,8 @@ class CudaFunc(NamedTuple):
     name: str
     start_line: int
     end_line: int
+    body_start: int
+    body_end: int
     direct_wait: bool
     callees: frozenset[str]
 
@@ -553,8 +599,8 @@ def find_model_fastpath_hazards(
                 Finding(
                     rel,
                     ln,
-                    "hot-arena-resize",
-                    f"DeviceBuf allocation inside hot {fn.short_name}() triggers synchronous cudaMalloc/cudaFree; "
+                    "hot-device-buffer-alloc",
+                    f"DeviceBuf/DeviceBuffer allocation inside hot {fn.short_name}() triggers synchronous cudaMalloc/cudaFree; "
                     "allocate from nn::Ctx or pre-sized Arena",
                 )
             )
@@ -683,21 +729,230 @@ def index_cuda_functions(comment_free: str, masked: str) -> list[CudaFunc]:
         body_mk = masked[body_start:body_end]
         direct_wait = bool(PDL_WAIT_RE.search(body_cf))
         callees = frozenset(cm.group(1) for cm in CALL_IDENT_RE.finditer(body_mk) if cm.group(1) not in CUDA_SIG_SKIP)
-        funcs.append(CudaFunc(kind, func_name, start_line, end_line, direct_wait, callees))
+        funcs.append(CudaFunc(kind, func_name, start_line, end_line, body_start, body_end, direct_wait, callees))
         cursor = body_end
     return funcs
 
 
-def parse_pdl_launch_calls(masked: str) -> list[tuple[int, int, list[str]]]:
-    """Return (start_line, end_line, args) for each pdl_launch(...) call."""
-    calls: list[tuple[int, int, list[str]]] = []
+def parse_pdl_launch_calls(masked: str) -> list[tuple[str, int, int, list[str]]]:
+    """Return (callee, start_line, end_line, args) for each pdl_launch/launch_pdl call."""
+    calls: list[tuple[str, int, int, list[str]]] = []
     for m in PDL_LAUNCH_RE.finditer(masked):
         if masked[max(0, m.start() - 32) : m.start()].rstrip().endswith(("cudaError_t", "void", "auto")):
             continue
+        callee = m.group(1)
+        min_args = 5 if callee == "launch_pdl" else 6
         args, close_pos, closed = _split_call_args(masked, m.end() - 1, allow_angle_first_arg=True)
-        if closed and len(args) >= 6:
-            calls.append((masked.count("\n", 0, m.start()) + 1, masked.count("\n", 0, close_pos) + 1, args))
+        if closed and len(args) >= min_args:
+            calls.append((callee, masked.count("\n", 0, m.start()) + 1, masked.count("\n", 0, close_pos) + 1, args))
     return calls
+
+
+def resolve_local_kernel_alias(masked_lines: list[str], start_ln: int, kname: str) -> str:
+    """Resolve `auto fn = some_kernel<...>;` within the preceding 24 lines."""
+    lo = max(0, start_ln - 25)
+    window = "\n".join(masked_lines[lo : start_ln - 1])
+    resolved = kname
+    for m in LOCAL_KERNEL_ALIAS_RE.finditer(window):
+        if m.group(1) == kname:
+            resolved = m.group(2).rsplit("::", 1)[-1].strip()
+    return resolved
+
+
+def _collect_sys_helpers(funcs: list[CudaFunc], comment_free: str) -> tuple[set[str], set[str]]:
+    """Find __device__ helpers that transitively perform .sys release or acquire operations."""
+    dev_bodies: dict[str, str] = {}
+    for fn in funcs:
+        if fn.kind == "__device__":
+            dev_bodies[fn.name] = dev_bodies.get(fn.name, "") + "\n" + comment_free[fn.body_start : fn.body_end]
+
+    rel_helpers = {nm for nm, body in dev_bodies.items() if SYS_RELEASE_RE.search(body)}
+    acq_helpers = {nm for nm, body in dev_bodies.items() if SYS_ACQUIRE_RE.search(body)}
+    changed = True
+    while changed:
+        changed = False
+        for nm, body in dev_bodies.items():
+            if nm not in rel_helpers and any(re.search(rf"\b{re.escape(h)}\s*\(", body) for h in rel_helpers):
+                rel_helpers.add(nm)
+                changed = True
+            if nm not in acq_helpers and any(re.search(rf"\b{re.escape(h)}\s*\(", body) for h in acq_helpers):
+                acq_helpers.add(nm)
+                changed = True
+    return rel_helpers, acq_helpers
+
+
+def _expr_is_host_mapped(expr: str, sys_bases: set[str], host_aliases: set[str]) -> bool:
+    norm = re.sub(r"\s+", "", expr)
+    if norm in sys_bases or norm in host_aliases:
+        return True
+    parts = [p for p in re.split(r"\.|->", norm) if p]
+    if not parts:
+        return False
+    if parts[0] in host_aliases:
+        return True
+    return any(HOST_MAPPED_NAME_RE.search(p) for p in parts)
+
+
+def find_cuda_kernel_hazards(
+    rel: str,
+    funcs: list[CudaFunc],
+    comment_free: str,
+    masked: str,
+    raw_lines: list[str],
+) -> list[Finding]:
+    """Detect cluster relaxed barriers after DSMEM stores, relaxed split-K done atomics, and .sys mapped-host races."""
+    findings: list[Finding] = []
+    sys_rel_helpers, sys_acq_helpers = _collect_sys_helpers(funcs, comment_free)
+    sys_rel_call_re = (
+        re.compile(r"\b(?:" + "|".join(re.escape(h) for h in sorted(sys_rel_helpers)) + r")\s*\(")
+        if sys_rel_helpers
+        else None
+    )
+    sys_acq_call_re = (
+        re.compile(r"\b(?:" + "|".join(re.escape(h) for h in sorted(sys_acq_helpers)) + r")\s*\(")
+        if sys_acq_helpers
+        else None
+    )
+    for fn in funcs:
+        body_cf = comment_free[fn.body_start : fn.body_end]
+        body_mk = masked[fn.body_start : fn.body_end]
+
+        if store_m := DSMEM_STORE_RE.search(body_cf):
+            for rel_m in CLUSTER_ARRIVE_RELAXED_RE.finditer(body_cf):
+                if rel_m.start() <= store_m.start():
+                    continue
+                ln = masked.count("\n", 0, fn.body_start + rel_m.start()) + 1
+                if is_allowed(raw_lines, ln - 1):
+                    continue
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "cluster-relaxed-after-dsmem",
+                        f"barrier.cluster.arrive.relaxed after st.shared::cluster in {fn.name}(); "
+                        "use barrier.cluster.arrive.release.aligned",
+                    )
+                )
+
+        for atom_m in SPLITK_RELAXED_DONE_RE.finditer(body_mk):
+            ln = masked.count("\n", 0, fn.body_start + atom_m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "splitk-relaxed-done",
+                    f"relaxed atomicAdd on completion counter in {fn.name}(); "
+                    "use atom_add_acq_rel_gpu / splitk_arrive_last_u32 + __ldcg",
+                )
+            )
+
+        if fn.kind != "__global__":
+            continue
+
+        rel_positions = [m.start() for m in SYS_RELEASE_RE.finditer(body_cf)]
+        if sys_rel_call_re is not None:
+            rel_positions.extend(m.start() for m in sys_rel_call_re.finditer(body_mk))
+        is_sys_acq = bool(SYS_ACQUIRE_RE.search(body_cf)) or (
+            sys_acq_call_re is not None and bool(sys_acq_call_re.search(body_mk))
+        )
+
+        if is_sys_acq:
+            for weak_m in SYS_WEAK_LOAD_RE.finditer(body_cf):
+                ln = masked.count("\n", 0, fn.body_start + weak_m.start()) + 1
+                if is_allowed(raw_lines, ln - 1):
+                    continue
+                tok = weak_m.group(1) or weak_m.group(0)
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "sys-acquire-weak-load",
+                        f"{tok} in .sys-synchronized {fn.name}(); "
+                        "use ld.relaxed.sys.global.* / ld.acquire.sys.global.* for GPU<-CPU mapped-host reads",
+                    )
+                )
+
+        if rel_positions:
+            last_rel_pos = max(rel_positions)
+            sys_bases: set[str] = set()
+            for helper_re in (sys_rel_call_re, sys_acq_call_re):
+                if helper_re is None:
+                    continue
+                for cm in helper_re.finditer(body_mk):
+                    call_args, _, _ = _split_call_args(body_mk, cm.end() - 1)
+                    for arg in call_args:
+                        for am in SYS_ADDR_MEMBER_RE.finditer(arg):
+                            sys_bases.add(re.sub(r"\s+", "", am.group(1)))
+            host_aliases: set[str] = set()
+            for decl_m in PTR_ALIAS_DECL_RE.finditer(body_mk, 0, last_rel_pos):
+                alias = decl_m.group(1)
+                rhs = decl_m.group(2)
+                rhs_idents = re.findall(r"[A-Za-z_]\w*(?:(?:\.|->)[A-Za-z_]\w*)*", rhs)
+                if any(_expr_is_host_mapped(id_expr, sys_bases, host_aliases) for id_expr in rhs_idents):
+                    host_aliases.add(alias)
+            for st_m in PLAIN_PTR_STORE_RE.finditer(body_mk, 0, last_rel_pos):
+                if st_m.group("deref"):
+                    stmt_start = max(
+                        body_mk.rfind(";", 0, st_m.start()),
+                        body_mk.rfind("{", 0, st_m.start()),
+                        body_mk.rfind("}", 0, st_m.start()),
+                    ) + 1
+                    prefix = body_mk[stmt_start : st_m.start()].strip()
+                    if prefix and not prefix.endswith(")") and prefix != "else":
+                        continue
+                base = st_m.group("arrow") or st_m.group("subexpr") or st_m.group("deref") or ""
+                if not base or not _expr_is_host_mapped(base, sys_bases, host_aliases):
+                    continue
+                ln = masked.count("\n", 0, fn.body_start + st_m.start()) + 1
+                if is_allowed(raw_lines, ln - 1):
+                    continue
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "sys-release-plain-store",
+                        f"plain store to mapped-host '{base}' before .sys release in {fn.name}(); "
+                        "use st.relaxed.sys.global.* before __threadfence_system()/st.release.sys",
+                    )
+                )
+    return findings
+
+
+def find_family_tree_hazards(
+    masked_by_file: dict[str, str],
+    raw_lines_by_file: dict[str, list[str]],
+) -> list[Finding]:
+    """Cross-file per-family structural checks: dead L2PersistPartition members."""
+    families: dict[str, list[str]] = {}
+    for rel in masked_by_file:
+        parts = PurePosixPath(rel.replace("\\", "/")).parts
+        if len(parts) >= 5 and parts[0:3] == ("native", "src", "models") and parts[3] != "common":
+            families.setdefault(parts[3], []).append(rel)
+
+    findings: list[Finding] = []
+    for fam, rels in sorted(families.items()):
+        fam_masked = "\n".join(masked_by_file[r] for r in rels)
+        if L2_PERSIST_CTOR_RE.search(fam_masked) or L2_APPLY_WINDOW_RE.search(fam_masked):
+            continue
+        for r in sorted(rels):
+            if not r.endswith(".h"):
+                continue
+            mk = masked_by_file[r]
+            raw = raw_lines_by_file[r]
+            for m in L2_PERSIST_MEMBER_RE.finditer(mk):
+                ln = mk.count("\n", 0, m.start()) + 1
+                if not is_allowed(raw, ln - 1):
+                    findings.append(
+                        Finding(
+                            r,
+                            ln,
+                            "dead-l2-persist-member",
+                            f"L2PersistPartition member '{m.group(1)}' in family '{fam}' is never constructed or applied via apply_l2_access_window()",
+                        )
+                    )
+    return findings
 
 
 def extract_kernel_name(arg0: str) -> str:
@@ -992,6 +1247,28 @@ def find_unchecked_cuda_calls(rel: str, masked: str, raw_lines: list[str]) -> li
     return findings
 
 
+def _find_model_leak_line_hit(rel: str, ln: int, no_comment: str) -> Finding | None:
+    if m := MODEL_PRED_LEAK_RE.search(no_comment):
+        return Finding(rel, ln, "model-leak-identifier", f"model-specific predicate '{m.group(0).strip()}' in kernels/nn")
+    if m := MODEL_NAME_LEAK_RE.search(no_comment):
+        return Finding(rel, ln, "model-leak-identifier", f"model-specific identifier/key '{m.group(1)}' in kernels/nn")
+    return None
+
+
+def _count_model_leak_hits(rel: str, lines: list[str], cf_lines: list[str], mk_lines: list[str]) -> int:
+    if not rel.startswith(LAYER_BOUNDARY_DIRS):
+        return 0
+    count = 0
+    for idx in range(len(lines)):
+        code = mk_lines[idx] if idx < len(mk_lines) else ""
+        if not code.strip() or is_allowed(lines, idx):
+            continue
+        nc = cf_lines[idx] if idx < len(cf_lines) else ""
+        if _find_model_leak_line_hit(rel, idx + 1, nc) is not None:
+            count += 1
+    return count
+
+
 def scan_file(
     path: Path,
     root: Path = ROOT,
@@ -1011,6 +1288,7 @@ def scan_file(
     cf_lines = comment_free.split("\n")
     mk_lines = masked.split("\n")
     out: list[Finding] = []
+    model_leak_hits: list[Finding] = []
     in_encode = False
     is_hot = rel.startswith(HOT_DIRS)
     is_dit = bool(DIT_FILE_RE.match(rel)) or rel.startswith(DIT_PREFIXES)
@@ -1041,10 +1319,8 @@ def scan_file(
         if is_layer_core:
             if m := LAYER_INCLUDE_LEAK_RE.search(no_comment):
                 out.append(Finding(rel, ln, "layer-include-leak", f"forbidden upper-layer include '{m.group(0).strip()}' in kernels/nn"))
-            if m := MODEL_PRED_LEAK_RE.search(no_comment):
-                out.append(Finding(rel, ln, "model-leak-identifier", f"model-specific predicate '{m.group(0).strip()}' in kernels/nn"))
-            elif m := MODEL_NAME_LEAK_RE.search(no_comment):
-                out.append(Finding(rel, ln, "model-leak-identifier", f"model-specific identifier/key '{m.group(1)}' in kernels/nn"))
+            if hit := _find_model_leak_line_hit(rel, ln, no_comment):
+                model_leak_hits.append(hit)
         if DEVICE_SYNC_RE.search(code):
             out.append(Finding(rel, ln, "device-sync", "cudaDeviceSynchronize() stalls all GPU streams"))
         if m := RAW_HOST_PIN_RE.search(code):
@@ -1120,12 +1396,16 @@ def scan_file(
                     "raw [tela:perf] log inside DiT/common/nn code; route through perf::state()",
                 )
             )
+    if model_leak_hits:
+        cap = MODEL_LEAK_LEGACY_ALLOWLIST.get(rel, 0)
+        if len(model_leak_hits) > cap:
+            out.extend(model_leak_hits[cap:])
     out.extend(find_unchecked_cuda_calls(rel, masked, lines))
     out.extend(find_model_fastpath_hazards(rel, masked, lines, family_arena_names=family_arena_names))
     return out
 
 
-def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
+def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> tuple[list[Finding], dict[str, int]]:
     counts = {
         "dit_files": 0,
         "nn_files": 0,
@@ -1159,6 +1439,12 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
                 funcs_by_file[rel] = index_cuda_functions(cf, mk)
 
     wait_by_file, wait_global = resolve_pdl_waits(funcs_by_file)
+    globals_by_name: dict[str, list[str]] = {}
+    for rel_f, fns_f in funcs_by_file.items():
+        for fn in fns_f:
+            if fn.kind == "__global__":
+                globals_by_name.setdefault(fn.name, []).append(rel_f)
+    pdl_globals: set[tuple[str, str]] = set()
 
     family_arenas: dict[str, set[str]] = {}
     for _, rel in files:
@@ -1204,29 +1490,148 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
 
         if path.suffix in {".cu", ".cuh"}:
             findings.extend(
+                find_cuda_kernel_hazards(
+                    rel,
+                    funcs_by_file[rel],
+                    cf_by_file[rel],
+                    masked_by_file[rel],
+                    raw_lines_by_file[rel],
+                )
+            )
+            findings.extend(
                 find_msvc_nested_lambda_captures(
                     rel, masked_by_file[rel], raw_lines_by_file[rel], device_ranges=dev_spans
                 )
             )
 
-        if path.suffix in {".cu", ".cuh"} and rel != "native/src/kernels/common/pdl.cuh" and "pdl_launch" in masked_by_file[rel]:
+        if (
+            path.suffix in {".cu", ".cuh"}
+            and rel != "native/src/kernels/common/pdl.cuh"
+            and ("pdl_launch" in masked_by_file[rel] or "launch_pdl" in masked_by_file[rel])
+        ):
             raw_lines = raw_lines_by_file[rel]
-            for start_ln, end_ln, args in parse_pdl_launch_calls(masked_by_file[rel]):
+            masked_lines = masked_by_file[rel].splitlines()
+            for callee, start_ln, end_ln, args in parse_pdl_launch_calls(masked_by_file[rel]):
                 if any(is_allowed(raw_lines, ln - 1) for ln in range(start_ln, end_ln + 1)):
                     continue
-                if re.fullmatch(r"(?:false|0)", args[5].strip()):
+                enable_idx = 4 if callee == "launch_pdl" else 5
+                if re.fullmatch(r"(?:false|0)", args[enable_idx].strip()):
                     continue
                 kname = extract_kernel_name(args[0])
+                resolved = resolve_local_kernel_alias(masked_lines, start_ln, kname)
+                if resolved != kname:
+                    kname = resolved
                 has_wait = wait_by_file.get((rel, kname), wait_global.get(kname, False))
+                cands = globals_by_name.get(kname, [])
+                if rel in cands:
+                    pdl_globals.add((rel, kname))
+                else:
+                    cuh_cands = [r for r in cands if r.endswith(".cuh")]
+                    for r in cuh_cands or cands:
+                        pdl_globals.add((r, kname))
                 if not has_wait:
                     findings.append(
                         Finding(
                             rel,
                             start_ln,
                             "pdl-missing-wait",
-                            f"pdl_launch({kname}, ...) enables PDL but kernel lacks pdl_wait()/pdl_wait_fenced()",
+                            f"{callee}({kname}, ...) enables PDL but kernel lacks pdl_wait()/pdl_wait_fenced()",
                         )
                     )
+
+    pdl_ldg_counts: dict[str, int] = {}
+    for rel, fns in sorted(funcs_by_file.items()):
+        if rel in {"native/src/kernels/common/pdl.cuh", "native/src/kernels/common/l2.cuh"}:
+            continue
+        pdl_in_file = [fn for fn in fns if fn.kind == "__global__" and (rel, fn.name) in pdl_globals]
+        if not pdl_in_file:
+            continue
+        dev_by_name: dict[str, list[CudaFunc]] = {}
+        for fn in fns:
+            if fn.kind == "__device__":
+                dev_by_name.setdefault(fn.name, []).append(fn)
+        checked: list[CudaFunc] = list(pdl_in_file)
+        seen_dev: set[str] = set()
+        queue: deque[str] = deque(sorted({c for fn in pdl_in_file for c in fn.callees}))
+        while queue:
+            dname = queue.popleft()
+            if dname in seen_dev or dname not in dev_by_name:
+                continue
+            seen_dev.add(dname)
+            for dfn in dev_by_name[dname]:
+                checked.append(dfn)
+                for callee in sorted(dfn.callees):
+                    if callee not in seen_dev:
+                        queue.append(callee)
+        mk_lines = masked_by_file[rel].splitlines()
+        raw_lines = raw_lines_by_file[rel]
+        seen_lines: set[int] = set()
+        file_pdl_hits: list[Finding] = []
+        for fn in checked:
+            for ln in range(fn.start_line, fn.end_line + 1):
+                if ln in seen_lines or ln - 1 >= len(mk_lines):
+                    continue
+                if is_allowed(raw_lines, ln - 1):
+                    continue
+                if m := PDL_NONCOHERENT_LDG_RE.search(mk_lines[ln - 1]):
+                    seen_lines.add(ln)
+                    file_pdl_hits.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "pdl-noncoherent-ldg",
+                            f"{m.group(1)}() inside PDL-launched {fn.kind} {fn.name}(); "
+                            "use pdl_load_gpu_relaxed_* for mutable inter-kernel buffers or "
+                            "ld_ro_weight_* for immutable weights",
+                        )
+                    )
+        file_pdl_hits.sort(key=lambda f: f.line)
+        pdl_ldg_counts[rel] = len(file_pdl_hits)
+        cap = PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST.get(rel, 0)
+        if len(file_pdl_hits) > cap:
+            findings.extend(file_pdl_hits[cap:])
+
+    findings.extend(find_family_tree_hazards(masked_by_file, raw_lines_by_file))
+
+    check_stale = check_stale_allowlists if check_stale_allowlists is not None else (root.resolve() == ROOT)
+    if check_stale:
+        scanned_rels = {rel for _, rel in files}
+        for allow_rel in sorted(MODEL_LEAK_LEGACY_ALLOWLIST):
+            if allow_rel not in scanned_rels:
+                findings.append(
+                    Finding(
+                        allow_rel,
+                        1,
+                        "stale-model-leak-allowlist",
+                        "deleted/renamed file still listed in MODEL_LEAK_LEGACY_ALLOWLIST; remove stale entry",
+                    )
+                )
+            else:
+                hits = _count_model_leak_hits(
+                    allow_rel,
+                    raw_lines_by_file[allow_rel],
+                    cf_by_file[allow_rel].split("\n"),
+                    masked_by_file[allow_rel].split("\n"),
+                )
+                if hits == 0:
+                    findings.append(
+                        Finding(
+                            allow_rel,
+                            1,
+                            "stale-model-leak-allowlist",
+                            "file now has 0 model-leak-identifier hits; remove stale entry from MODEL_LEAK_LEGACY_ALLOWLIST",
+                        )
+                    )
+        for allow_rel in sorted(PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST):
+            if allow_rel not in scanned_rels or pdl_ldg_counts.get(allow_rel, 0) == 0:
+                findings.append(
+                    Finding(
+                        allow_rel,
+                        1,
+                        "stale-pdl-ldg-allowlist",
+                        "deleted or cleaned file still listed in PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST; remove stale entry",
+                    )
+                )
     return findings, counts
 
 

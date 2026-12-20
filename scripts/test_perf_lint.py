@@ -311,10 +311,12 @@ def test_model_fastpath_contract_rules() -> None:
         assert sorted(by_rule.get("hot-arena-resize", [])) == [
             ("native/src/models/badfam/dit.cpp", 15),
             ("native/src/models/badfam/dit.cpp", 16),
-            ("native/src/models/badfam/dit.cpp", 17),
             ("native/src/models/badfam/dit.cpp", 35),
             ("native/src/models/badfam/dit.cpp", 38),
         ], f"hot-arena-resize mismatch: {by_rule}"
+        assert by_rule.get("hot-device-buffer-alloc") == [
+            ("native/src/models/badfam/dit.cpp", 17),
+        ], f"hot-device-buffer-alloc mismatch: {by_rule}"
         assert by_rule.get("hot-stack-h2d") == [
             ("native/src/models/badfam/dit.cpp", 22),
             ("native/src/models/badfam/dit.cpp", 23),
@@ -327,6 +329,306 @@ def test_model_fastpath_contract_rules() -> None:
             ("native/src/models/badfam/dit.cpp", 46),
             ("native/src/models/badfam/dit.cpp", 48),
         ], f"silent-graph-disable mismatch: {by_rule}"
+
+
+def test_perf_lint_pdl_noncoherent_ldg() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_pdl_ldg_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "native/src/kernels/moe/bad_pdl.cu",
+            "\n".join(
+                [
+                    "__device__ int bad_helper(const int* p) { return __ldg(p); }",
+                    "__device__ int good_helper(const int* p) { return pdl_load_gpu_relaxed_i32(p); }",
+                    "__global__ void bad_kernel(const int* wl, const float* wts, const float* wf) {",
+                    "  pdl_wait();",
+                    "  int a = __ldg(wl);",
+                    "  float b = load_ro_f32(wts);",
+                    "  int c = bad_helper(wl);",
+                    "  float d = ld_ro_weight_f32(wf);",
+                    "  (void)(a + b + c + d);",
+                    "}",
+                    "__global__ void good_kernel(const int* wl, const float* wts, const float* wf) {",
+                    "  pdl_wait();",
+                    "  int a = pdl_load_gpu_relaxed_i32(wl);",
+                    "  float b = pdl_load_gpu_relaxed_f32(wts);",
+                    "  int c = good_helper(wl);",
+                    "  float d = ld_ro_weight_f32(wf);",
+                    "  (void)(a + b + c + d);",
+                    "}",
+                    "__global__ void non_pdl_kernel(const int* p) { (void)__ldg(p); }",
+                    "void run(cudaStream_t s, bool en, const int* wl, const float* wts, const float* wf) {",
+                    "  pdl_launch(bad_kernel, dim3(1), dim3(32), 0, s, en, wl, wts, wf);",
+                    "  pdl_launch(good_kernel, dim3(1), dim3(32), 0, s, en, wl, wts, wf);",
+                    "  pdl_launch(non_pdl_kernel, dim3(1), dim3(32), 0, s, false, wl);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        findings, _ = perf_lint.scan_tree(root)
+        pdl_ldg = [f for f in findings if f.rule == "pdl-noncoherent-ldg"]
+        assert sorted(f.line for f in pdl_ldg) == [1, 5, 6], f"expected lines [1, 5, 6], got {pdl_ldg}"
+
+
+def test_cuda_coherence_rules() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_cuda_hazards_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "native/src/kernels/linear/hazards.cu",
+            "\n".join(
+                [
+                    "__global__ void bad_cluster(uint32_t addr, float v) {",
+                    '  asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");',
+                    '  asm volatile("st.shared::cluster.f32 [%0], %1;" :: "r"(addr), "f"(v) : "memory");',
+                    '  asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");',
+                    "}",
+                    "__global__ void good_cluster(uint32_t addr, float v) {",
+                    '  asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");',
+                    '  asm volatile("st.shared::cluster.f32 [%0], %1;" :: "r"(addr), "f"(v) : "memory");',
+                    '  asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");',
+                    "}",
+                    "__global__ void bad_splitk(uint32_t* split_done, uint32_t* done_ctas, int bx) {",
+                    "  atomicAdd(split_done + bx, 1u);",
+                    "  atomicAdd(done_ctas, 1u);",
+                    "}",
+                    "__global__ void good_splitk(uint32_t* split_done, int bx) {",
+                    "  (void)splitk_arrive_last_u32(split_done, bx, 4);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        findings, _ = perf_lint.scan_tree(root)
+        by_rule: dict[str, list[int]] = {}
+        for f in findings:
+            by_rule.setdefault(f.rule, []).append(f.line)
+        assert by_rule.get("cluster-relaxed-after-dsmem") == [4], f"cluster: {by_rule}"
+        assert by_rule.get("splitk-relaxed-done") == [12, 13], f"splitk: {by_rule}"
+
+
+def test_sys_mapped_host_coherence_rules() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_sys_") as td:
+        root = Path(td)
+        bad = write_case(
+            root,
+            "native/src/kernels/moe/bad_ring.cu",
+            "\n".join(
+                [
+                    "__device__ uint32_t load_acq(const uint32_t* p) {",
+                    '    uint32_t v; asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p)); return v;',
+                    "}",
+                    "__device__ void store_rel(uint32_t* p, uint32_t v) {",
+                    '    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v));',
+                    "}",
+                    "__global__ void ring_publish(Args a, int tid) {",
+                    "    a.dev_scratch[tid] = tid;",
+                    "    *a.seq_dev = 1u;",
+                    "    a.ids_host_dev[tid] = tid;",
+                    "    float* dst = a.x_host_dev + tid;",
+                    "    dst[0] = 1.0f;",
+                    "    a.ctrl->meta = 42u;",
+                    "    *a.ctrl = 7u;",
+                    "    __threadfence_system();",
+                    "    store_rel(&a.ctrl->ticket, 1u);",
+                    "}",
+                    "__global__ void ring_consume(Args a, int tid) {",
+                    "    while (load_acq(&a.ctrl->done) == 0u) {}",
+                    "    float x = __ldcv(a.out_host_dev + tid);",
+                    "    float y = __ldg(a.out_host_dev + tid + 1);",
+                    "    a.out_gpu[tid] = x + y;",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        bad_hits, _ = perf_lint.scan_tree(root)
+        by_rule: dict[str, list[int]] = {}
+        for f in bad_hits:
+            if f.file == "native/src/kernels/moe/bad_ring.cu":
+                by_rule.setdefault(f.rule, []).append(f.line)
+        assert by_rule.get("sys-release-plain-store") == [10, 12, 13, 14], by_rule
+        assert by_rule.get("sys-acquire-weak-load") == [20, 21], by_rule
+
+        bad.unlink()
+        write_case(
+            root,
+            "native/src/kernels/moe/good_ring.cu",
+            "\n".join(
+                [
+                    "__device__ uint32_t load_acq(const uint32_t* p) {",
+                    '    uint32_t v; asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p)); return v;',
+                    "}",
+                    "__device__ void store_rel(uint32_t* p, uint32_t v) {",
+                    '    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v));',
+                    "}",
+                    "__device__ void store_sys_f32(float* p, float v) {",
+                    '    asm volatile("st.relaxed.sys.global.f32 [%0], %1;" :: "l"(p), "f"(v));',
+                    "}",
+                    "__device__ void store_sys_u32(uint32_t* p, uint32_t v) {",
+                    '    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v));',
+                    "}",
+                    "__device__ float load_sys_f32(const float* p) {",
+                    '    float v; asm volatile("ld.relaxed.sys.global.f32 %0, [%1];" : "=f"(v) : "l"(p)); return v;',
+                    "}",
+                    "__global__ void ring_publish(Args a, int tid) {",
+                    "    a.dev_scratch[tid] = tid;",
+                    "    float* dst = a.x_host_dev + tid;",
+                    "    store_sys_f32(dst, 1.0f);",
+                    "    store_sys_u32(&a.ctrl->meta, 42u);",
+                    "    __threadfence_system();",
+                    "    store_rel(&a.ctrl->ticket, 1u);",
+                    "}",
+                    "__global__ void ring_consume(Args a, int tid) {",
+                    "    while (load_acq(&a.ctrl->done) == 0u) {}",
+                    "    float x = load_sys_f32(a.out_host_dev + tid);",
+                    "    a.out_gpu[tid] = x;",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        good_hits, _ = perf_lint.scan_tree(root)
+        assert not good_hits, f"clean .sys ring should pass with 0 violations, got {good_hits}"
+
+
+def test_dead_l2_persist_member() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_l2_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "native/src/models/badfam/dit.h",
+            "struct State {\n  cuda::L2PersistPartition l2_persist_partition;\n};\n",
+        )
+        write_case(
+            root,
+            "native/src/models/goodfam/dit.h",
+            "struct State {\n  cuda::L2PersistPartition l2_persist_partition;\n};\n",
+        )
+        write_case(
+            root,
+            "native/src/models/goodfam/dit.cpp",
+            "void init_l2(std::size_t n, cudaStream_t s) {\n"
+            "  state_->l2_persist_partition = cuda::L2PersistPartition(n);\n"
+            "  (void)apply_l2_access_window(s, spec);\n"
+            "}\n",
+        )
+        findings, _ = perf_lint.scan_tree(root)
+        dead = [(f.file, f.line) for f in findings if f.rule == "dead-l2-persist-member"]
+        assert dead == [("native/src/models/badfam/dit.h", 2)], f"expected badfam/dit.h:2, got {dead}"
+
+
+def test_stale_model_leak_allowlist() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_stale_leak_") as td:
+        root = Path(td)
+        orig_ml = dict(perf_lint.MODEL_LEAK_LEGACY_ALLOWLIST)
+        orig_pdl = dict(perf_lint.PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST)
+        try:
+            perf_lint.MODEL_LEAK_LEGACY_ALLOWLIST.clear()
+            perf_lint.MODEL_LEAK_LEGACY_ALLOWLIST.update({
+                "native/src/nn/legacy.cpp": 1,
+                "native/src/nn/ghost.cpp": 1,
+            })
+            perf_lint.PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST.clear()
+
+            # 1 hit matches cap -> 0 violations; 2 hits exceeds cap -> 1 violation on line 2
+            p = write_case(root, "native/src/nn/legacy.cpp", "bool f() { return is_h3(); }\n")
+            assert not [f for f in perf_lint.scan_file(p, root=root) if f.rule == "model-leak-identifier"]
+
+            write_case(root, "native/src/nn/legacy.cpp", "bool f() { return is_h3(); }\nbool g() { return is_qwen(); }\n")
+            grown = [f for f in perf_lint.scan_file(p, root=root) if f.rule == "model-leak-identifier"]
+            assert [f.line for f in grown] == [2], grown
+
+            # Cleaned to 0 hits + missing ghost.cpp both trigger stale-model-leak-allowlist
+            write_case(root, "native/src/nn/legacy.cpp", "bool f() { return true; }\n")
+            stale_hits, _ = perf_lint.scan_tree(root, check_stale_allowlists=True)
+            stale_files = {f.file for f in stale_hits if f.rule == "stale-model-leak-allowlist"}
+            assert stale_files == {"native/src/nn/legacy.cpp", "native/src/nn/ghost.cpp"}, stale_files
+        finally:
+            perf_lint.MODEL_LEAK_LEGACY_ALLOWLIST.clear()
+            perf_lint.MODEL_LEAK_LEGACY_ALLOWLIST.update(orig_ml)
+            perf_lint.PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST.clear()
+            perf_lint.PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST.update(orig_pdl)
+
+
+def test_overloaded_sys_helpers_and_deterministic_pdl_allowlist() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_overload_pdl_") as td:
+        root = Path(td)
+        # Overloaded __device__ helpers: 1st overload uses .sys PTX, 2nd same-name overload does not.
+        write_case(
+            root,
+            "native/src/kernels/moe/overload_sys.cu",
+            "\n".join(
+                [
+                    "__device__ void signal_sys(uint32_t* p, uint32_t v) {",
+                    '  asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v));',
+                    "}",
+                    "__device__ void signal_sys(int x) { (void)x; }",
+                    "__device__ uint32_t poll_sys(const uint32_t* p) {",
+                    '  uint32_t v; asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p)); return v;',
+                    "}",
+                    "__device__ uint32_t poll_sys(int x) { return uint32_t(x); }",
+                    "__global__ void pub(Args a, int tid) {",
+                    "  a.ctrl->meta = 1u;",
+                    "  signal_sys(&a.ctrl->ticket, 1u);",
+                    "}",
+                    "__global__ void sub(Args a, int tid) {",
+                    "  while (poll_sys(&a.ctrl->done) == 0u) {}",
+                    "  float x = __ldcv(a.out_host_dev + tid);",
+                    "  a.out_gpu[tid] = x;",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        hits, _ = perf_lint.scan_tree(root)
+        by_rule: dict[str, list[int]] = {}
+        for f in hits:
+            if f.file == "native/src/kernels/moe/overload_sys.cu":
+                by_rule.setdefault(f.rule, []).append(f.line)
+        assert by_rule.get("sys-release-plain-store") == [10], by_rule
+        assert by_rule.get("sys-acquire-weak-load") == [15], by_rule
+
+        # Deterministic PDL allowlist slicing (helper on line 1, kernel hits on lines 4 & 5 -> cap=2 reports line 5).
+        orig_ml = dict(perf_lint.MODEL_LEAK_LEGACY_ALLOWLIST)
+        orig_pdl = dict(perf_lint.PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST)
+        try:
+            perf_lint.MODEL_LEAK_LEGACY_ALLOWLIST.clear()
+            perf_lint.PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST.clear()
+            rel_pdl = "native/src/kernels/moe/pdl_slice.cu"
+            perf_lint.PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST.update({
+                rel_pdl: 2,
+                "native/src/kernels/moe/ghost_pdl.cu": 1,
+            })
+            write_case(
+                root,
+                rel_pdl,
+                "\n".join(
+                    [
+                        "__device__ int h(const int* p) { return __ldg(p); }",
+                        "__global__ void k(const int* p) {",
+                        "  pdl_wait();",
+                        "  int a = __ldg(p);",
+                        "  int b = __ldg(p + 1);",
+                        "  (void)(a + b + h(p));",
+                        "}",
+                        "void go(cudaStream_t s, const int* p) { pdl_launch(k, dim3(1), dim3(32), 0, s, true, p); }",
+                    ]
+                )
+                + "\n",
+            )
+            pdl_hits, _ = perf_lint.scan_tree(root, check_stale_allowlists=True)
+            reported = [f.line for f in pdl_hits if f.file == rel_pdl and f.rule == "pdl-noncoherent-ldg"]
+            assert reported == [5], f"expected deterministic slice reporting line [5], got {reported}"
+            stale_pdl = [f.file for f in pdl_hits if f.rule == "stale-pdl-ldg-allowlist"]
+            assert stale_pdl == ["native/src/kernels/moe/ghost_pdl.cu"], stale_pdl
+        finally:
+            perf_lint.MODEL_LEAK_LEGACY_ALLOWLIST.clear()
+            perf_lint.MODEL_LEAK_LEGACY_ALLOWLIST.update(orig_ml)
+            perf_lint.PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST.clear()
+            perf_lint.PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST.update(orig_pdl)
 
 
 def test_cli_root_flag() -> None:
@@ -355,10 +657,16 @@ def main() -> int:
     test_hot_sync_memcpy_and_memset()
     test_unchecked_cuda_and_null_host_func()
     test_model_fastpath_contract_rules()
+    test_perf_lint_pdl_noncoherent_ldg()
+    test_cuda_coherence_rules()
+    test_sys_mapped_host_coherence_rules()
+    test_dead_l2_persist_member()
+    test_stale_model_leak_allowlist()
+    test_overloaded_sys_helpers_and_deterministic_pdl_allowlist()
     test_cli_root_flag()
     test_empty_tree_fails_closed()
     test_live_repo_clean_and_counts_all_families()
-    print("PASS test_perf_lint (10/10)")
+    print("PASS test_perf_lint (16/16)")
     return 0
 
 

@@ -8,6 +8,7 @@ exited 0 under --strict, which is indistinguishable from a genuinely clean repo.
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,11 @@ CASES = (
     Case("dead-header-strict", "dead_header", ("--strict",), 1, ("Unincluded internal headers", "orphan.cuh")),
     Case("dead-source-strict", "dead_source", ("--strict",), 1, ("Uncompiled source files", "orphan.cpp")),
     Case("reachable-all-ok", "reachable_all", ("--strict",), 0, ("1_kernels", "0 /   2 dirty files")),
+    Case("slop-filename-bad", "slop_filename_bad", ("--strict",), 1, ("slop_filename",)),
+    Case("slop-filename-ok", "slop_filename_ok", ("--strict",), 0, ("1_kernels", "0 /   1 dirty files")),
+    Case("shared-family-bad", "shared_family_bad", ("--strict",), 1, ("shared_family_filename",)),
+    Case("shared-family-ok", "shared_family_ok", ("--strict",), 0, ("2_models_nn", "0 /   3 dirty files")),
+    Case("large-file-advisory-ok", "large_file_advisory", ("--strict",), 0, ("Large files (advisory only",)),
 )
 
 
@@ -116,6 +122,58 @@ def make_repo(root: Path, layout: str) -> Path:
         (kernels / "ok.cu").write_text('#include "kernels/helper.cuh"\n' + CLEAN_CU, encoding="utf-8")
         (root / "CMakeLists.txt").write_text("file(GLOB_RECURSE k src/kernels/*.cu)\n", encoding="utf-8")
         return root
+    if layout == "slop_filename_bad":
+        for rel in (
+            "native/src/models/common/foo_helpers.cpp",
+            "native/src/nn/math_utils.cpp",
+            "native/src/core/junk_misc.cpp",
+            "native/src/kernels/moe/bar_helper.cu",
+            "native/src/models/common/bar_common.cpp",
+        ):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(CLEAN_CU, encoding="utf-8")
+        return root
+    if layout == "slop_filename_ok":
+        attn = root / "native" / "src" / "kernels" / "attn"
+        attn.mkdir(parents=True, exist_ok=True)
+        (attn / "gqa_common.cu").write_text(CLEAN_CU, encoding="utf-8")
+        return root
+    if layout == "shared_family_bad":
+        for rel in (
+            "native/src/models/common/h3_ops.cpp",
+            "native/src/models/common/ideogram4_attn.cpp",
+            "native/src/nn/seedvr2_norm.cpp",
+            "native/src/kernels/moe/relayvsr_route.cu",
+            "native/src/lora/qwen3vl_keys.cpp",
+            "native/src/plan/wan_schedule.cpp",
+        ):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(CLEAN_CU, encoding="utf-8")
+        return root
+    if layout == "shared_family_ok":
+        common = root / "native" / "src" / "models" / "common"
+        fam = root / "native" / "src" / "models" / "h3"
+        common.mkdir(parents=True, exist_ok=True)
+        fam.mkdir(parents=True, exist_ok=True)
+        (common / "want_ops.cpp").write_text(CLEAN_CU, encoding="utf-8")
+        (common / "sampler.cpp").write_text(CLEAN_CU, encoding="utf-8")
+        (fam / "h3_dit.cpp").write_text(CLEAN_CU, encoding="utf-8")
+        return root
+    if layout == "large_file_advisory":
+        fam = root / "native" / "src" / "models" / "h3"
+        kdir = root / "native" / "src" / "kernels" / "dense"
+        fam.mkdir(parents=True, exist_ok=True)
+        kdir.mkdir(parents=True, exist_ok=True)
+        (fam / "big.cpp").write_text("namespace tela {\n" + "\n" * 999 + "}\n", encoding="utf-8")
+        (kdir / "big.cu").write_text("namespace tela {\n" + "\n" * 1499 + "}\n", encoding="utf-8")
+        return root
+    if layout == "stale_allowlist_bad":
+        core = root / "native" / "src" / "core"
+        core.mkdir(parents=True, exist_ok=True)
+        (core / "ok.cpp").write_text(CLEAN_CU, encoding="utf-8")
+        return root
     raise AssertionError(f"unknown layout {layout}")
 
 
@@ -145,6 +203,67 @@ def main() -> int:
             if not ok:
                 failures += 1
                 print(f"  missing={missing} json_ok={json_ok}\n  out={out[:400]}")
+
+        for cid, layout, rule, expected_hits in (
+            ("slop-filename-bad-count", "slop_filename_bad", "slop_filename", 5),
+            ("shared-family-bad-count", "shared_family_bad", "shared_family_filename", 6),
+        ):
+            checks += 1
+            repo = make_repo(base / cid, layout)
+            json_path = base / f"{cid}.json"
+            rc, out = run_gate(repo, ("--strict", "--json", "{json}"), json_path)
+            report = json.loads(json_path.read_text(encoding="utf-8")) if json_path.is_file() else {}
+            got = report.get("rule_counts", {}).get(rule, 0)
+            ok = rc == 1 and got == expected_hits
+            print(f"{'PASS' if ok else 'FAIL'} {cid}: rc={rc} {rule}={got} expected={expected_hits}")
+            if not ok:
+                failures += 1
+                print(f"  out={out[:400]}")
+
+        checks += 1
+        repo = make_repo(base / "large-file-advisory-json", "large_file_advisory")
+        json_path = base / "large-file-advisory-json.json"
+        rc, out = run_gate(repo, ("--strict", "--json", "{json}"), json_path)
+        report = json.loads(json_path.read_text(encoding="utf-8")) if json_path.is_file() else {}
+        lf_files = {lf["file"] for lf in report.get("large_files", [])}
+        ok = rc == 0 and lf_files == {"native/src/models/h3/big.cpp", "native/src/kernels/dense/big.cu"}
+        print(f"{'PASS' if ok else 'FAIL'} large-file-advisory-json: rc={rc} files={sorted(lf_files)}")
+        if not ok:
+            failures += 1
+            print(f"  out={out[:400]}")
+
+        sys.path.insert(0, str(GATE.parent))
+        import style_scan as ss  # noqa: E402
+
+        checks += 1
+        repo = make_repo(base / "stale-missing-detail", "stale_allowlist_bad")
+        orig_allow = ss.SLOP_FILENAME_ALLOWLIST
+        try:
+            ss.SLOP_FILENAME_ALLOWLIST = frozenset({"src/models/common/ghost_helpers.h"})
+            report = ss.scan_repo(repo, check_stale_allowlists=True)
+        finally:
+            ss.SLOP_FILENAME_ALLOWLIST = orig_allow
+        has_missing = any(
+            h["rule"] == "stale_allowlist" and "missing/deleted" in h["detail"]
+            for files in report.get("slices", {}).values()
+            for entry in files
+            for h in entry["hits"]
+        )
+        ok = report.get("rule_counts", {}).get("stale_allowlist", 0) == 1 and has_missing
+        print(f"{'PASS' if ok else 'FAIL'} stale-allowlist-missing: missing={has_missing}")
+        if not ok:
+            failures += 1
+            print(f"  report={report.get('rule_counts')}")
+
+        checks += 1
+        win_slop = ss.check_src_guardrails(r"native\src\nn\math_utils.cpp", pfx="native/")
+        win_fam = ss.check_src_guardrails(r"native\src\models\common\seedvr2_ops.cpp", pfx="native/")
+        ok = any(h["rule"] == "slop_filename" for h in win_slop) and any(
+            h["rule"] == "shared_family_filename" for h in win_fam
+        )
+        print(f"{'PASS' if ok else 'FAIL'} windows-backslash-paths: ok={ok}")
+        if not ok:
+            failures += 1
 
     print(f"\n{checks - failures}/{checks} checks passed")
     return 1 if failures else 0

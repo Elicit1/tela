@@ -90,14 +90,17 @@ def step_lint() -> None:
     py = sys.executable
     _run([py, "scripts/style_scan.py", ".", "--include-tests", "--strict"])
     _run([py, "scripts/perf_lint.py", "--strict"])
-    for self_test in (
+    self_tests = [
         "scripts/test_perf_lint.py",
         "scripts/test_check_nsys_budget.py",
         "scripts/test_style_scan.py",
-        "scripts/test_profile_mem.py",
+        "scripts/test_check_refactor_parity.py",
         "scripts/test_check_spills.py",
         "scripts/test_check_cuda_sanitizers.py",
-    ):
+    ]
+    if sys.platform.startswith("linux"):
+        self_tests.append("scripts/test_profile_mem.py")
+    for self_test in self_tests:
         _run([py, self_test])
     _run([py, "-m", "unittest", "discover", "-s", "comfyui", "-p", "test_*.py", "-v"])
 

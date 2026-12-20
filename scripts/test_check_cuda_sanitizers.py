@@ -124,6 +124,13 @@ class CheckCudaSanitizersTest(unittest.TestCase):
                         self.assertIn("--leak-check", c)
                         self.assertEqual(c[c.index("--leak-check") + 1], "no")
 
+                # 1b. Optional positional build_dir argument works identically to --build.
+                seen_cmds.clear()
+                rc_pos = mod.main([str(root), "--filter", "^fast_one$", "--tools", "racecheck"])
+                self.assertEqual(rc_pos, 0)
+                self.assertEqual(len(seen_cmds), 1)
+                self.assertEqual(seen_cmds[0][-1], "--fast")
+
                 # 2. --full mode: adds initcheck with track-filtered-global-memory=no, memcheck --leak-check full, no --fast.
                 seen_cmds.clear()
                 rc_full = mod.main(["--build", str(root), "--full", "--filter", "^fast_one$"])
@@ -152,6 +159,16 @@ class CheckCudaSanitizersTest(unittest.TestCase):
                 # 5. Non-matching --filter exits 2.
                 rc_empty = mod.main(["--build", str(root), "--filter", "does_not_exist"])
                 self.assertEqual(rc_empty, 2)
+
+    def test_timeout_expired_decodes_bytes_stdout(self) -> None:
+        t = mod.DiscoveredTest(name="slow_one", command=("/fake/test_slow",), supports_fast=False)
+        err = subprocess.TimeoutExpired(cmd=["compute-sanitizer"], timeout=1, output=b"partial\xffoutput\n")
+        with mock.patch.object(mod.subprocess, "run", side_effect=err):
+            res = mod.run_one("/fake/compute-sanitizer", t, "memcheck", False, False, 1)
+        self.assertEqual(res.status, "TIMEOUT")
+        self.assertEqual(res.returncode, 124)
+        self.assertIn("partial", res.output)
+        self.assertIn("output", res.output)
 
 
 if __name__ == "__main__":

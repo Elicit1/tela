@@ -7,7 +7,7 @@ import json
 import re
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 CPP_EXTS = {".h", ".hpp", ".cuh", ".cpp", ".cc", ".cu", ".c"}
 TEXT_EXTS = {".md", ".txt", ".py", ".sh", ".cmake", ".yml", ".yaml", ".json"}
@@ -83,6 +83,64 @@ CPP_KEYWORDS = {
     "int8_t", "int16_t", "int32_t", "int64_t", "size_t", "std", "true", "false", "nullptr",
     "struct", "class", "enum", "template", "typename", "using", "namespace", "throw", "try", "catch",
 }
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+SLOP_FILENAME_RE = re.compile(r"_(?:helpers?|utils?|misc)\.(?:h|hpp|cuh|cpp|cc|cu|c)$", re.IGNORECASE)
+COMMON_STUTTER_RE = re.compile(r"_common\.[^.]+$", re.IGNORECASE)
+SHARED_FAMILY_STEM_RE = re.compile(
+    r"^(?:h3|ideogram4|seedvr2|relayvsr|qwen3vl|wan(?:[^a-z]|$))",
+    re.IGNORECASE,
+)
+SHARED_FAMILY_DIRS: tuple[str, ...] = (
+    "src/models/common/",
+    "src/nn/",
+    "src/kernels/",
+    "src/lora/",
+    "src/plan/",
+)
+LARGE_FILE_ADVISORY_CPP = 1000
+LARGE_FILE_ADVISORY_CUDA = 1500
+
+SLOP_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
+SHARED_FAMILY_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
+
+
+def _norm_rel(rel: str, pfx: str = "") -> str:
+    norm = rel.replace("\\", "/")
+    norm_pfx = pfx.replace("\\", "/")
+    return norm[len(norm_pfx) :] if norm_pfx and norm.startswith(norm_pfx) else norm
+
+
+def check_src_guardrails(rel: str, pfx: str = "") -> list[dict]:
+    trimmed = _norm_rel(rel, pfx)
+    if not trimmed.startswith("src/"):
+        return []
+    hits: list[dict] = []
+    path = PurePosixPath(trimmed)
+    parts = path.parts
+    name = path.name
+
+    is_slop = bool(SLOP_FILENAME_RE.search(name))
+    is_common_stutter = len(parts) >= 3 and parts[-2] == "common" and bool(COMMON_STUTTER_RE.search(name))
+    if (is_slop or is_common_stutter) and trimmed not in SLOP_FILENAME_ALLOWLIST:
+        reason = "redundant '_common' inside common/" if is_common_stutter else "slop suffix (_helper/_util/_misc)"
+        hits.append({
+            "line": 1,
+            "rule": "slop_filename",
+            "detail": f"forbidden filename '{name}' ({reason})",
+        })
+
+    if trimmed.startswith(SHARED_FAMILY_DIRS):
+        if SHARED_FAMILY_STEM_RE.search(path.stem) and trimmed not in SHARED_FAMILY_FILENAME_ALLOWLIST:
+            hits.append({
+                "line": 1,
+                "rule": "shared_family_filename",
+                "detail": f"model-family prefix in shared layer filename '{name}'",
+            })
+
+    return hits
 
 
 def build_slices(root: Path) -> list[tuple[str, tuple[str, ...]]]:
@@ -523,9 +581,16 @@ def find_dead_sources(root: Path, pfx: str, include_tests: bool, changed: set[st
     return dead
 
 
-def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = False, diff_base: str | None = None) -> dict:
+def scan_repo(
+    root: Path,
+    include_tests: bool = False,
+    strict_cosmetic: bool = False,
+    diff_base: str | None = None,
+    check_stale_allowlists: bool | None = None,
+) -> dict:
     slices = build_slices(root)
     pfx = "native/" if (root / "native" / "src").is_dir() else ""
+    check_stale = check_stale_allowlists if check_stale_allowlists is not None else (root.resolve() == REPO_ROOT)
     changed = git_changed_files(root, diff_base) if diff_base else None
     slice_files: dict[str, list[dict]] = collections.defaultdict(list)
     totals: dict[str, int] = collections.Counter()
@@ -536,6 +601,8 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
     body_hashes: dict[str, list[tuple[str, int, str]]] = collections.defaultdict(list)
     all_text_corpus: list[str] = []
     candidate_assets: list[str] = []
+    seen_src_files: set[str] = set()
+    large_files: list[dict] = []
     two_space_files = 0
     four_space_files = 0
 
@@ -569,12 +636,19 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
 
         hits: list[dict] = []
         if is_cpp:
+            trimmed_rel = rel[len(pfx) :] if pfx and rel.startswith(pfx) else rel
+            if trimmed_rel.startswith("src/"):
+                seen_src_files.add(trimmed_rel)
+                thresh = LARGE_FILE_ADVISORY_CUDA if Path(rel).suffix.lower() in {".cu", ".cuh"} else LARGE_FILE_ADVISORY_CPP
+                if len(lines) > thresh and (changed is None or rel in changed):
+                    large_files.append({"file": rel, "loc": len(lines), "threshold": thresh})
             style = detect_indent_style(lines)
             if style == 2:
                 two_space_files += 1
             elif style == 4:
                 four_space_files += 1
             hits = scan_cpp_file(rel, text, lines, sl, helper_defs, block_hashes, lut_hashes, body_hashes)
+            hits.extend(check_src_guardrails(rel, pfx))
         else:
             for idx, line in enumerate(lines, 1):
                 if Path(rel).name != "style_scan.py" and MARKER_RE.search(line):
@@ -585,6 +659,24 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
 
         if hits:
             slice_files[sl].append({"file": rel, "loc": len(lines), "hit_count": len(hits), "hits": hits})
+
+    if check_stale:
+        stale_by_file: dict[str, list[dict]] = collections.defaultdict(list)
+        for allowlist_name, entries in (
+            ("SLOP_FILENAME_ALLOWLIST", SLOP_FILENAME_ALLOWLIST),
+            ("SHARED_FAMILY_FILENAME_ALLOWLIST", SHARED_FAMILY_FILENAME_ALLOWLIST),
+        ):
+            for entry_rel in sorted(entries):
+                if entry_rel not in seen_src_files:
+                    full_rel = f"{pfx}{entry_rel}"
+                    stale_by_file[full_rel].append({
+                        "line": 1,
+                        "rule": "stale_allowlist",
+                        "detail": f"missing/deleted file listed in {allowlist_name}; remove stale entry",
+                    })
+        for full_rel, shs in sorted(stale_by_file.items()):
+            sl_stale = classify_slice(full_rel, slices) or "2_models_nn"
+            slice_files[sl_stale].append({"file": full_rel, "loc": 0, "hit_count": len(shs), "hits": shs})
 
     # If the repo itself uses 2-space indentation (>= 50% of C++ files), drop indent_2space noise
     repo_is_2space = two_space_files >= four_space_files
@@ -659,6 +751,7 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
         "dead_goldens": dead_goldens,
         "dead_headers": dead_headers,
         "dead_sources": dead_sources,
+        "large_files": sorted(large_files, key=lambda x: -x["loc"]),
         "dup_blocks": [
             {"pair": list(pair), "samples": samples}
             for pair, samples in sorted(dup_blocks_by_pair.items(), key=lambda kv: -len(kv[1]))[:25]
@@ -737,6 +830,7 @@ def main() -> int:
     ap.add_argument("--include-tests", action="store_true")
     ap.add_argument("--strict-cosmetic", action="store_true", help="Include cosmetic constexpr naming / long_func hits")
     ap.add_argument("--strict", action="store_true", help="Exit nonzero if any rule hit or dead golden fixture is found")
+    ap.add_argument("--check-stale-allowlists", action="store_true", default=None, help="Enforce stale allowlist checks even outside REPO_ROOT")
     ap.add_argument("--diff", dest="diff_base", help="Per-PR mode: report findings only for files changed vs <base> (still indexes whole repo for duplicates)")
     ap.add_argument("--markdown", action="store_true", help="Print GitHub PR comment markdown")
     ap.add_argument("--json", dest="json_out")
@@ -748,6 +842,7 @@ def main() -> int:
         include_tests=args.include_tests,
         strict_cosmetic=args.strict_cosmetic,
         diff_base=args.diff_base,
+        check_stale_allowlists=args.check_stale_allowlists,
     )
     scanned = sum(v for k, v in report["totals"].items() if k.endswith("_total_files"))
     if not scanned:
@@ -811,6 +906,15 @@ def main() -> int:
     print(f"\nCross-file 7-line copy-paste pairs: {len(report['dup_blocks'])}")
     for b in report["dup_blocks"][:10]:
         print(f"  {b['pair'][0]} <-> {b['pair'][1]}")
+
+    if report.get("large_files"):
+        print(
+            f"\nLarge files (advisory only — split into <folder>/{{a,b,c}} only along clean semantic seams): "
+            f"{len(report['large_files'])}"
+        )
+        for lf in report["large_files"][:10]:
+            print(f"  {lf['file']}: {lf['loc']} LOC (>{lf['threshold']})")
+
     if args.strict and strict_fail:
         return 1
     return 0
