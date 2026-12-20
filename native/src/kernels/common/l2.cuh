@@ -276,4 +276,31 @@ __device__ __forceinline__ void cp_async16(uint32_t dst, const void* gmem) {
 #endif
 }
 
+template <Evict E, int PrefetchBytes = 0>
+__device__ __forceinline__ void cp_async16_hint(uint32_t dst, const void* gmem, uint64_t pol) {
+    static_assert(PrefetchBytes == 0 || PrefetchBytes == 128 || PrefetchBytes == 256);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (k_hinted<E>) {
+        if constexpr (PrefetchBytes == 256) {
+            asm volatile("cp.async.cg.shared.global.L2::cache_hint.L2::256B [%0], [%1], 16, %2;"
+                         :: "r"(dst), "l"(gmem), "l"(pol)
+                         : "memory");
+        } else if constexpr (PrefetchBytes == 128) {
+            asm volatile("cp.async.cg.shared.global.L2::cache_hint.L2::128B [%0], [%1], 16, %2;"
+                         :: "r"(dst), "l"(gmem), "l"(pol)
+                         : "memory");
+        } else {
+            asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
+                         :: "r"(dst), "l"(gmem), "l"(pol)
+                         : "memory");
+        }
+    } else {
+        cp_async16(dst, gmem);
+    }
+#else
+    (void)pol;
+    cp_async16(dst, gmem);
+#endif
+}
+
 }  // namespace tela::l2

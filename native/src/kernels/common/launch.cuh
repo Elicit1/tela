@@ -10,6 +10,16 @@
 #include <cstdint>
 #include <type_traits>
 
+#ifndef TELA_GRID_CONSTANT
+#if defined(__CUDACC__) && !defined(__clang__) && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 11 || (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 7)) && \
+    (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+#define TELA_GRID_CONSTANT const __grid_constant__
+#else
+#define TELA_GRID_CONSTANT const
+#endif
+#endif
+
 namespace tela::kernels {
 
 #if defined(__CUDACC__)

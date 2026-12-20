@@ -1,9 +1,9 @@
 #include "core/check.h"
-#include "core/os.h"
 #include "core/perf.h"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
 #include "kernels/common/pdl.cuh"
+#include "kernels/common/tma.cuh"
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/int4_common.cuh"
 #include "kernels/linear/nvfp4_format.h"
@@ -144,31 +144,10 @@ struct GemmA8Args {
   int M, N, K, s_x_stride, s_w_stride, rank, grp_n;
 };
 
-using TensorMapEncodeTiledFn = CUresult(CUDAAPI*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*,
-                                                  const cuuint64_t*, const cuuint64_t*, const cuuint32_t*,
-                                                  const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
-                                                  CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
-
-TensorMapEncodeTiledFn tensor_map_encode_fn() noexcept {
-  static TensorMapEncodeTiledFn fn = []() -> TensorMapEncodeTiledFn {
-    void* lib = os::load_library(os::cuda_driver_library_name());
-    if (!lib) return nullptr;
-    return reinterpret_cast<TensorMapEncodeTiledFn>(os::load_symbol(lib, "cuTensorMapEncodeTiled"));
-  }();
-  return fn;
-}
-
 bool make_tma_desc_2d(CUtensorMap& desc, const void* ptr, int rows, int row_bytes, int box_cols, int box_rows,
                       CUtensorMapSwizzle swizzle) noexcept {
-  const auto encode = tensor_map_encode_fn();
-  if (!encode || rows <= 0 || row_bytes < box_cols || (row_bytes & 15) != 0) return false;
-  const cuuint64_t global_dim[2] = {static_cast<cuuint64_t>(row_bytes), static_cast<cuuint64_t>(rows)};
-  const cuuint64_t global_stride[1] = {static_cast<cuuint64_t>(row_bytes)};
-  const cuuint32_t box_dim[2] = {static_cast<cuuint32_t>(box_cols), static_cast<cuuint32_t>(box_rows)};
-  const cuuint32_t elem_stride[2] = {1u, 1u};
-  return encode(&desc, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2u, const_cast<void*>(ptr), global_dim, global_stride, box_dim,
-                elem_stride, CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+  return rows > 0 && tela::kernels::tma::make_desc_2d(desc, ptr, static_cast<std::uint64_t>(rows), row_bytes, box_cols,
+                                                      box_rows, swizzle);
 }
 
 bool make_tma_desc_2d_sw64(CUtensorMap& desc, const void* ptr, int rows, int k_bytes, int box_rows) noexcept {
@@ -195,43 +174,11 @@ int pick_a8_grp_n(int dev, int k) {
 using w4a8::detail::map_cta_group;
 using w4a8::detail::sync_consumers_256;
 
-__device__ __forceinline__ void mbarrier_init(std::uint64_t* mbar, int arrive_count) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(mbar));
-  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(addr), "r"(arrive_count) : "memory");
-#else
-  (void)mbar; (void)arrive_count;
-  __trap();
-#endif
-}
-
-__device__ __forceinline__ void mbarrier_fence_init() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
-#else
-  __trap();
-#endif
-}
-
-__device__ __forceinline__ void mbarrier_arrive_expect_tx(std::uint64_t* mbar, std::uint32_t tx_bytes) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(mbar));
-  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(addr), "r"(tx_bytes) : "memory");
-#else
-  (void)mbar; (void)tx_bytes;
-  __trap();
-#endif
-}
-
-__device__ __forceinline__ void mbarrier_arrive(std::uint64_t* mbar) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(mbar));
-  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" ::"r"(addr) : "memory");
-#else
-  (void)mbar;
-  __trap();
-#endif
-}
+using tela::kernels::tma::mbarrier_arrive;
+using tela::kernels::tma::mbarrier_arrive_expect_tx;
+using tela::kernels::tma::mbarrier_fence_init;
+using tela::kernels::tma::mbarrier_init;
+using tela::kernels::tma::mbarrier_wait_parity;
 
 template <int RegCount>
 __device__ __forceinline__ void warpgroup_reg_inc() {
@@ -244,76 +191,6 @@ template <int RegCount>
 __device__ __forceinline__ void warpgroup_reg_dec() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
   asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" ::"n"(RegCount));
-#endif
-}
-
-__device__ __forceinline__ void mbarrier_wait_parity(std::uint64_t* mbar, std::uint32_t phase) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(mbar));
-  asm volatile(
-      "{\n"
-      ".reg .pred p;\n"
-      "$L_mbar_wait_%=:\n"
-      "mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, 0x400;\n"
-      "@!p bra $L_mbar_wait_%=;\n"
-      "}\n" ::"r"(addr),
-      "r"(phase)
-      : "memory");
-#else
-  (void)mbar; (void)phase;
-  __trap();
-#endif
-}
-
-__device__ __forceinline__ void tma_load_2d(void* smem_dst, const CUtensorMap* desc, std::uint64_t* mbar, int coord0,
-                                            int coord1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  const std::uint32_t dst = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_dst));
-  const std::uint32_t bar = static_cast<std::uint32_t>(__cvta_generic_to_shared(mbar));
-  asm volatile(
-      "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes "
-      "[%0], [%1, {%3, %4}], [%2];\n" ::"r"(dst),
-      "l"(desc), "r"(bar), "r"(coord0), "r"(coord1)
-      : "memory");
-#else
-  (void)smem_dst; (void)desc; (void)mbar; (void)coord0; (void)coord1;
-  __trap();
-#endif
-}
-
-__device__ __forceinline__ void tma_load_2d_hint(void* smem_dst, const CUtensorMap* desc, std::uint64_t* mbar,
-                                                 int coord0, int coord1, std::uint64_t cache_hint) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  if constexpr (l2::k_hinted<l2::Evict::last>) {
-    const std::uint32_t dst = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_dst));
-    const std::uint32_t bar = static_cast<std::uint32_t>(__cvta_generic_to_shared(mbar));
-    asm volatile(
-        "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint "
-        "[%0], [%1, {%3, %4}], [%2], %5;\n" ::"r"(dst),
-        "l"(desc), "r"(bar), "r"(coord0), "r"(coord1), "l"(cache_hint)
-        : "memory");
-  } else {
-    tma_load_2d(smem_dst, desc, mbar, coord0, coord1);
-  }
-#else
-  (void)smem_dst; (void)desc; (void)mbar; (void)coord0; (void)coord1; (void)cache_hint;
-  __trap();
-#endif
-}
-
-__device__ __forceinline__ void tma_load_1d(void* smem_dst, const void* gmem_src, std::uint32_t bytes,
-                                            std::uint64_t* mbar) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  const std::uint32_t dst = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_dst));
-  const std::uint32_t bar = static_cast<std::uint32_t>(__cvta_generic_to_shared(mbar));
-  asm volatile(
-      "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes "
-      "[%0], [%1], %2, [%3];\n" ::"r"(dst),
-      "l"(gmem_src), "r"(bytes), "r"(bar)
-      : "memory");
-#else
-  (void)smem_dst; (void)gmem_src; (void)bytes; (void)mbar;
-  __trap();
 #endif
 }
 
@@ -401,18 +278,18 @@ __device__ __forceinline__ void issue_fp4_tma_stage(SmemTmaWsMain& main, std::ui
   const int k_byte = kt * k_bk_bytes;
   const int k64_0 = kt * 2;
   mbarrier_arrive_expect_tx(mbar, stage_tx_bytes);
-  tma_load_2d(main.A[st], tma_a, mbar, k_byte, bm);
-  tma_load_2d_hint(main.B[st], tma_b0, mbar, k_byte, bn, pol_b);
-  if constexpr (k_dual) tma_load_2d_hint(main.B[st] + 128 * k_bk_bytes, tma_b1, mbar, k_byte, bn, pol_b);
-  tma_load_1d(main.sA[st][0], a.s_x_u32 + w4a8::detail::wide_off(k64_0, a.s_x_stride, bm), sa_bytes, mbar);
-  tma_load_1d(main.sA[st][1], a.s_x_u32 + w4a8::detail::wide_off(k64_0 + 1, a.s_x_stride, bm), sa_bytes, mbar);
-  tma_load_1d(main.sB[st][0], a.s_w_u32 + w4a8::detail::wide_off(k64_0, a.s_w_stride, bn), sb_bytes, mbar);
-  tma_load_1d(main.sB[st][1], a.s_w_u32 + w4a8::detail::wide_off(k64_0 + 1, a.s_w_stride, bn), sb_bytes, mbar);
+  kernels::tma::load_2d(main.A[st], tma_a, mbar, k_byte, bm);
+  kernels::tma::load_2d_hint(main.B[st], tma_b0, mbar, k_byte, bn, pol_b);
+  if constexpr (k_dual) kernels::tma::load_2d_hint(main.B[st] + 128 * k_bk_bytes, tma_b1, mbar, k_byte, bn, pol_b);
+  kernels::tma::load_1d(main.sA[st][0], a.s_x_u32 + w4a8::detail::wide_off(k64_0, a.s_x_stride, bm), sa_bytes, mbar);
+  kernels::tma::load_1d(main.sA[st][1], a.s_x_u32 + w4a8::detail::wide_off(k64_0 + 1, a.s_x_stride, bm), sa_bytes, mbar);
+  kernels::tma::load_1d(main.sB[st][0], a.s_w_u32 + w4a8::detail::wide_off(k64_0, a.s_w_stride, bn), sb_bytes, mbar);
+  kernels::tma::load_1d(main.sB[st][1], a.s_w_u32 + w4a8::detail::wide_off(k64_0 + 1, a.s_w_stride, bn), sb_bytes, mbar);
   if constexpr (k_dual) {
-    tma_load_1d(main.sB[st][0] + 128, a.s_w_u32 + w4a8::detail::wide_off(k64_0, a.s_w_stride, n_half + bn), sb_bytes,
-                mbar);
-    tma_load_1d(main.sB[st][1] + 128, a.s_w_u32 + w4a8::detail::wide_off(k64_0 + 1, a.s_w_stride, n_half + bn),
-                sb_bytes, mbar);
+    kernels::tma::load_1d(main.sB[st][0] + 128, a.s_w_u32 + w4a8::detail::wide_off(k64_0, a.s_w_stride, n_half + bn),
+                          sb_bytes, mbar);
+    kernels::tma::load_1d(main.sB[st][1] + 128,
+                          a.s_w_u32 + w4a8::detail::wide_off(k64_0 + 1, a.s_w_stride, n_half + bn), sb_bytes, mbar);
   }
 }
 
@@ -1342,16 +1219,17 @@ __global__ void __launch_bounds__(k_ws_threads, 1)
           if (kt >= k_a8_stages_braw) mbarrier_wait_parity(&sm.main.empty_braw[st_r], ph_r ^ 1u);
           mbarrier_arrive_expect_tx(&sm.main.full_braw[st_r], braw_tx_bytes);
           if constexpr (k_dual) {
-            tma_load_2d(sm.main.B_raw[st_r], &tma_b0, &sm.main.full_braw[st_r], kt * 32, bn);
-            tma_load_2d(sm.main.B_raw[st_r] + 64 * 32, &tma_b1, &sm.main.full_braw[st_r], kt * 32, bn);
-            tma_load_1d(sm.main.sB_raw[st_r], a.s_w_u32 + w4a8::detail::wide_off(kt, a.s_w_stride, bn), sb_bytes,
-                        &sm.main.full_braw[st_r]);
-            tma_load_1d(sm.main.sB_raw[st_r] + 64, a.s_w_u32 + w4a8::detail::wide_off(kt, a.s_w_stride, n_half + bn),
-                        sb_bytes, &sm.main.full_braw[st_r]);
+            kernels::tma::load_2d(sm.main.B_raw[st_r], &tma_b0, &sm.main.full_braw[st_r], kt * 32, bn);
+            kernels::tma::load_2d(sm.main.B_raw[st_r] + 64 * 32, &tma_b1, &sm.main.full_braw[st_r], kt * 32, bn);
+            kernels::tma::load_1d(sm.main.sB_raw[st_r], a.s_w_u32 + w4a8::detail::wide_off(kt, a.s_w_stride, bn),
+                                  sb_bytes, &sm.main.full_braw[st_r]);
+            kernels::tma::load_1d(sm.main.sB_raw[st_r] + 64,
+                                  a.s_w_u32 + w4a8::detail::wide_off(kt, a.s_w_stride, n_half + bn), sb_bytes,
+                                  &sm.main.full_braw[st_r]);
           } else {
-            tma_load_2d(sm.main.B_raw[st_r], &tma_b0, &sm.main.full_braw[st_r], kt * 32, bn);
-            tma_load_1d(sm.main.sB_raw[st_r], a.s_w_u32 + w4a8::detail::wide_off(kt, a.s_w_stride, bn), sb_bytes,
-                        &sm.main.full_braw[st_r]);
+            kernels::tma::load_2d(sm.main.B_raw[st_r], &tma_b0, &sm.main.full_braw[st_r], kt * 32, bn);
+            kernels::tma::load_1d(sm.main.sB_raw[st_r], a.s_w_u32 + w4a8::detail::wide_off(kt, a.s_w_stride, bn),
+                                  sb_bytes, &sm.main.full_braw[st_r]);
           }
           if (++st_r == k_a8_stages_braw) {
             st_r = 0;
@@ -1361,9 +1239,9 @@ __global__ void __launch_bounds__(k_ws_threads, 1)
           const int st_a = kt & 3;
           if (kt >= k_a8_stages_a) mbarrier_wait_parity(&sm.main.empty_a[st_a], ((kt >> 2) ^ 1) & 1);
           mbarrier_arrive_expect_tx(&sm.main.full_a[st_a], a_tx_bytes);
-          tma_load_2d(sm.main.A[st_a], &tma_a, &sm.main.full_a[st_a], kt * 64, bm);
-          tma_load_1d(sm.main.sA[st_a], a.s_x_u16 + w4a8::detail::wide_off(kt, a.s_x_stride, bm), sa_bytes,
-                      &sm.main.full_a[st_a]);
+          kernels::tma::load_2d(sm.main.A[st_a], &tma_a, &sm.main.full_a[st_a], kt * 64, bm);
+          kernels::tma::load_1d(sm.main.sA[st_a], a.s_x_u16 + w4a8::detail::wide_off(kt, a.s_x_stride, bm), sa_bytes,
+                                &sm.main.full_a[st_a]);
         }
       }
       return;
