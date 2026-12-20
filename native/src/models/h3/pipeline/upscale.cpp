@@ -86,6 +86,7 @@ std::vector<float> unscale_audio_latent(std::span<const float> audio, float audi
 }
 
 std::pair<int, int> resolve_upscale_target_size(const model::LatentUpscalerSpec& spec, int src_w, int src_h) {
+  if (spec.same_size) return {src_w, src_h};
   if (spec.width > 0 && spec.height > 0) return {spec.width, spec.height};
   return {round_to_32(double(src_w) * spec.scale), round_to_32(double(src_h) * spec.scale)};
 }
@@ -252,21 +253,27 @@ void apply_split_audio_carry(model::LatentUpscaleMode mode, engine::AudioMode au
 }
 
 void resolve_latent_upscaler_mode(model::LatentUpscalerSpec& spec, bool has_spatial_residual, bool emit_log) {
-  if (!spec.active()) return;
+  if (!spec.has_checkpoint()) return;
   if (has_spatial_residual) {
     if (spec.mode == model::LatentUpscaleMode::split)
       throw engine::ValidationError(
           "latent-upscaler: TaoMate-RefVSR upsampler cannot be combined with :<S1>+<S2> split mode",
+          "latent-upscaler");
+    if (spec.refine_steps > 2)
+      throw engine::ValidationError(
+          std::format("latent-upscaler: TaoMate-RefVSR upsampler only supports :steps=1 or :steps=2, got :steps={}",
+                      spec.refine_steps),
           "latent-upscaler");
     spec.mode = model::LatentUpscaleMode::refvsr;
     if (spec.denoise <= 0.f) spec.denoise = 0.5f;
     if (emit_log)
       log("latent_upscaler",
           std::format("auto-detected TaoMate-RefVSR upsampler (denoise={:g} steps={})", spec.denoise,
-                      spec.refvsr_steps));
-  } else if (spec.has_explicit_steps) {
-    throw engine::ValidationError("latent-upscaler: :steps=<1|2> is only supported on TaoMate-RefVSR upsamplers",
-                                  "latent-upscaler");
+                      spec.refvsr_steps()));
+  } else if (spec.refine_steps > 0 && spec.mode != model::LatentUpscaleMode::refine) {
+    throw engine::ValidationError(
+        "latent-upscaler: :steps=<1|2> is only supported on TaoMate-RefVSR upsamplers (or with :denoise=<d>)",
+        "latent-upscaler");
   }
 }
 
@@ -362,14 +369,15 @@ TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::St
   }
   if (spec.mode == model::LatentUpscaleMode::refine) {
     p.stage1_knots = opts.pack.knots;
-    p.stage2_knots = engine::inpaint::denoise_sigmas(opts.pack.knots, spec.denoise);
+    p.stage2_knots =
+        engine::inpaint::denoise_sigmas(opts.pack.knots, spec.denoise, opts.pack.shift_video, spec.refine_steps);
     p.split_sigma = p.stage2_knots.front();
     return p;
   }
   if (spec.mode == model::LatentUpscaleMode::refvsr) {
     const float sigma = spec.denoise > 0.f ? spec.denoise : 0.5f;
     p.stage1_knots = opts.pack.knots;
-    p.stage2_knots = model::refvsr_sigma_schedule(sigma, spec.refvsr_steps, opts.pack.shift_video);
+    p.stage2_knots = model::refvsr_sigma_schedule(sigma, spec.refvsr_steps(), opts.pack.shift_video);
     p.split_sigma = sigma;
     return p;
   }
@@ -438,6 +446,7 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
     pack2.visual_aug = model::k_refvsr_visual_aug;
     pack2.audio_aug = 1.0f;
   }
+  if (opts.latent_upscaler.stage2_sampler) pack2.sampler = *opts.latent_upscaler.stage2_sampler;
   if (!pack2.sheet_megapixels && pack2.sheet_short_edge <= 0) {
     pack2.sheet_megapixels = double(s.geometry.width) * double(s.geometry.height) / (1024.0 * 1024.0);
   }
@@ -510,54 +519,61 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   const int h2 = s.two_stage.target_height / 16;
   const int w2 = s.two_stage.target_width / 16;
 
-  model.liteca_cache.reset();
-  model.arena.release();
-  if (model.graph_cache) model.graph_cache->clear();
-
-  const std::size_t mapped =
-      model.heap.mapped() + model.branch_heap.mapped() + model::controlnet::mapped_bytes(model);
-  const std::size_t avail_no_evict =
-      vram::usable_bytes_or_fallback(opts.device, mapped + model.arena.capacity(), opts.vram_budget_bytes, mapped);
-  const std::size_t avail_after_park =
-      vram::usable_bytes_or_fallback(opts.device, mapped + model.arena.capacity(), opts.vram_budget_bytes, 0);
-
-  model::UpscaleExecOpts exec{};
-  exec.device = opts.device;
-  exec.arena = &model.arena;
-  exec.avail_no_evict_bytes = avail_no_evict;
-  exec.avail_after_park_bytes = avail_after_park;
-  exec.vram_budget_bytes = opts.vram_budget_bytes;
-  exec.cancel_flag = s.relay.cancel;
-  exec.on_release_peer_pins = [&] { release_dit_host_pins(model, stream); };
-  exec.on_need_park = [&](std::size_t need) {
-    ensure_vram(model, opts.device, opts.vram_budget_bytes, stream, need, std::size_t(256) << 20, "latent_upscaler");
-  };
-  exec.vae_checkpoint = !opts.video_vae.empty() ? opts.video_vae : opts.video_vae_decode;
-
   const bool standalone_refvsr = s.two_stage.skip_stage1_dit;
-  const std::span<const float> lr_video = standalone_refvsr ? std::span<const float>(s.canvas.encoded.latent)
-                                                            : std::span<const float>(stage1_res.video);
-  const auto up_t0 = Clock::now();
   std::vector<float> video_up;
-  {
-    ScopeGuard clear_up_arena{[&] {
-      model.liteca_cache.reset();
-      model.arena.release();
-      if (model.graph_cache) model.graph_cache->clear();
-    }};
+  if (opts.latent_upscaler.same_size) {
+    model.liteca_cache.reset();
+    video_up = std::move(stage1_res.video);
+    s.upscale_ms = 0.0;
+    log("latent_upscaler", std::format("mode=same_size src={}x{} t={} ms=0.0", w1 * 16, h1 * 16, t));
+  } else {
+    model.liteca_cache.reset();
+    model.arena.release();
+    if (model.graph_cache) model.graph_cache->clear();
+
+    const std::size_t mapped =
+        model.heap.mapped() + model.branch_heap.mapped() + model::controlnet::mapped_bytes(model);
+    const std::size_t avail_no_evict =
+        vram::usable_bytes_or_fallback(opts.device, mapped + model.arena.capacity(), opts.vram_budget_bytes, mapped);
+    const std::size_t avail_after_park =
+        vram::usable_bytes_or_fallback(opts.device, mapped + model.arena.capacity(), opts.vram_budget_bytes, 0);
+
+    model::UpscaleExecOpts exec{};
+    exec.device = opts.device;
+    exec.arena = &model.arena;
+    exec.avail_no_evict_bytes = avail_no_evict;
+    exec.avail_after_park_bytes = avail_after_park;
+    exec.vram_budget_bytes = opts.vram_budget_bytes;
+    exec.cancel_flag = s.relay.cancel;
+    exec.on_release_peer_pins = [&] { release_dit_host_pins(model, stream); };
+    exec.on_need_park = [&](std::size_t need) {
+      ensure_vram(model, opts.device, opts.vram_budget_bytes, stream, need, std::size_t(256) << 20, "latent_upscaler");
+    };
+    exec.vae_checkpoint = !opts.video_vae.empty() ? opts.video_vae : opts.video_vae_decode;
+
+    const std::span<const float> lr_video = standalone_refvsr ? std::span<const float>(s.canvas.encoded.latent)
+                                                              : std::span<const float>(stage1_res.video);
+    const auto up_t0 = Clock::now();
     {
-      perf::Range nvtx_up("latent_upscale");
-      video_up = model::LatentUpscaler::upscale(opts.latent_upscaler.checkpoint, lr_video, t, h1, w1, h2, w2, exec,
-                                                stream);
+      ScopeGuard clear_up_arena{[&] {
+        model.liteca_cache.reset();
+        model.arena.release();
+        if (model.graph_cache) model.graph_cache->clear();
+      }};
+      {
+        perf::Range nvtx_up("latent_upscale");
+        video_up = model::LatentUpscaler::upscale(opts.latent_upscaler.checkpoint, lr_video, t, h1, w1, h2, w2, exec,
+                                                  stream);
+      }
+      s.upscale_ms = since_ms(up_t0);
+      s.dit_peak_bytes = std::max(
+          {s.dit_peak_bytes,
+           model.heap.mapped() + model.branch_heap.mapped() + model::controlnet::mapped_bytes(model) +
+               model.arena.capacity(),
+           engine::current_vram_used_bytes(opts.device)});
+      log("latent_upscaler", std::format("src={}x{} dst={}x{} t={} ms={:.1f}", w1 * 16, h1 * 16, w2 * 16, h2 * 16, t,
+                                         s.upscale_ms));
     }
-    s.upscale_ms = since_ms(up_t0);
-    s.dit_peak_bytes = std::max(
-        {s.dit_peak_bytes,
-         model.heap.mapped() + model.branch_heap.mapped() + model::controlnet::mapped_bytes(model) +
-             model.arena.capacity(),
-         engine::current_vram_used_bytes(opts.device)});
-    log("latent_upscaler", std::format("src={}x{} dst={}x{} t={} ms={:.1f}", w1 * 16, h1 * 16, w2 * 16, h2 * 16, t,
-                                       s.upscale_ms));
   }
 
   if (opts.latent_upscaler.mode == model::LatentUpscaleMode::upscale_only) {
@@ -591,12 +607,21 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   s.eff_pack.knots = s.two_stage.stage2_knots;
   s.eff_pack.denoise = 1.0f;
   s.eff_pack.resume_step = 0;
+  const model::Sampler stage1_sampler = s.eff_pack.sampler;
   if (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr) {
     s.eff_pack.sampler = model::Sampler::euler;
     s.eff_pack.visual_aug = model::k_refvsr_visual_aug;
     s.eff_pack.audio_aug = 1.0f;
   }
   s.eff_attn = stage2_attention(opts, s.eff_attn);
+  if (opts.latent_upscaler.stage2_sampler) {
+    if (*opts.latent_upscaler.stage2_sampler != stage1_sampler)
+      log("latent_upscaler",
+          std::format("stage2 sampler={} (stage1 {})",
+                      parse::name_of(model::sampler_names, *opts.latent_upscaler.stage2_sampler),
+                      parse::name_of(model::sampler_names, stage1_sampler)));
+    s.eff_pack.sampler = *opts.latent_upscaler.stage2_sampler;
+  }
   s.eff_pack.audio_mode = stage2_audio_mode(opts.latent_upscaler.mode, s.eff_pack.audio_mode, !audio_vae.empty(),
                                             s.eff_pack.audio_window);
 

@@ -70,21 +70,39 @@ CanvasState read_latent_canvas(const model::Options& opts, const tela_inputs& ef
   if (!std::ranges::all_of(next.encoded.latent, [](float v) { return std::isfinite(v); }))
     throw engine::ValidationError("inpaint: latent --canvas contains non-finite values", "canvas");
   next.encoded.t = int(t), next.encoded.h = int(h), next.encoded.w = int(w);
-  if (st.has("audio")) {
-    const TensorView& ainfo = st.at("audio");
+  auto read_audio_tensor = [&](const char* name) -> std::pair<std::vector<float>, int> {
+    const TensorView& ainfo = st.at(name);
     if (!is_float_dtype(ainfo.dtype))
-      throw engine::ValidationError("inpaint: latent --canvas needs F32, F16 or BF16 'audio' values", "canvas");
+      throw engine::ValidationError(std::format("inpaint: latent --canvas needs F32, F16 or BF16 '{}' values", name),
+                                    "canvas");
     if (ainfo.shape.size() != 3 || ainfo.shape[0] != model::audio_in || ainfo.shape[1] != model::audio_streams ||
         ainfo.shape[2] <= 0 || ainfo.shape[2] > k_int_max)
-      throw engine::ValidationError(std::format("inpaint: latent --canvas needs 'audio' shape [{},{},A], got {}",
+      throw engine::ValidationError(std::format("inpaint: latent --canvas needs '{}' shape [{},{},A], got {}", name,
                                                 model::audio_in, model::audio_streams, format_shape(ainfo.shape)),
                                     "canvas");
-    next.encoded.audio_t = int(ainfo.shape[2]);
-    next.encoded.audio_latent = read_as<float>(st, "audio");
-    if (next.encoded.audio_latent.size() != std::size_t(model::audio_in) * model::audio_streams * next.encoded.audio_t)
-      throw engine::ValidationError("inpaint: latent --canvas 'audio' element count mismatch", "canvas");
-    if (!std::ranges::all_of(next.encoded.audio_latent, [](float v) { return std::isfinite(v); }))
-      throw engine::ValidationError("inpaint: latent --canvas 'audio' contains non-finite values", "canvas");
+    const int at = int(ainfo.shape[2]);
+    std::vector<float> data = read_as<float>(st, name);
+    if (data.size() != std::size_t(model::audio_in) * model::audio_streams * at)
+      throw engine::ValidationError(std::format("inpaint: latent --canvas '{}' element count mismatch", name), "canvas");
+    if (!std::ranges::all_of(data, [](float v) { return std::isfinite(v); }))
+      throw engine::ValidationError(std::format("inpaint: latent --canvas '{}' contains non-finite values", name),
+                                    "canvas");
+    return {std::move(data), at};
+  };
+  if (st.has("audio")) {
+    auto [data, at] = read_audio_tensor("audio");
+    next.encoded.audio_latent = std::move(data);
+    next.encoded.audio_t = at;
+  }
+  if (st.has("audio_state")) {
+    auto [data, at] = read_audio_tensor("audio_state");
+    if (next.encoded.audio_t > 0 && at != next.encoded.audio_t)
+      throw engine::ValidationError(
+          std::format("inpaint: latent --canvas 'audio_state' time {} does not match 'audio' time {}", at,
+                      next.encoded.audio_t),
+          "canvas");
+    next.encoded.audio_state = std::move(data);
+    next.encoded.audio_t = at;
   }
   next.active = true;
   return next;

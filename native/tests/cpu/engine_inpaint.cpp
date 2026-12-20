@@ -1,5 +1,6 @@
 #include "check.h"
 #include "core/safetensors.h"
+#include "engine/engine_internal.h"
 #include "engine/inpaint.h"
 #include "models/h3/dit.h"
 #include "models/h3/dit_sampler.h"
@@ -739,6 +740,126 @@ void test_common_diff_threshold_and_parse() {
   }
 }
 
+void test_audio_state_stop_resume_roundtrip() {
+  const check::ScratchDir tmp("audio_state_roundtrip");
+  constexpr int k_w = 128, k_h = 128, k_frames = 22, k_text = 4;
+  tela_inputs in{};
+  in.width = k_w, in.height = k_h, in.frames = k_frames, in.seed = 77, in.prompt = "resume audio state";
+
+  PackSettings s1_pack{};
+  s1_pack.knots = {1.0f, 0.9f, 0.75f, 0.55f, 0.3f, 0.0f};
+  s1_pack.sampler = model::Sampler::lcm;
+  s1_pack.audio_mode = AudioMode::generate;
+
+  const Geometry g = geometry(in, s1_pack);
+  const int lh = g.height / 16, lw = g.width / 16;
+  const std::size_t vf = std::size_t(model::latent_channels) * g.video_t * lh * lw;
+  const std::size_t af = std::size_t(model::audio_in) * model::audio_streams * g.audio_t;
+
+  Encoded enc1{};
+  enc1.prompt.tags.assign(k_text, 1);
+  enc1.prompt.states.resize(std::size_t(k_text) * model::text_dim);
+  const model::Request s1_req = pack(enc1, in, s1_pack);
+  check::require(s1_req.step_noise_audio.size() == 4, "5-step LCM pass1 has 4 step_noise_audio buffers");
+
+  std::vector<float> video_x0(vf, 0.125f);
+  std::vector<float> audio_x0(af), audio_st(af);
+  for (std::size_t i = 0; i < af; ++i) {
+    audio_x0[i] = float(int(i % 19) - 9) * 0.05f;
+    audio_st[i] = float(int(i % 29) - 14) * 0.125f;
+  }
+
+  const std::filesystem::path state_path = tmp.dir / "pass1_step3.safetensors";
+  const std::pair<std::string, TensorView> tensors[] = {
+      {"video", {Dtype::f32, {model::latent_channels, g.video_t, lh, lw},
+                 reinterpret_cast<const std::byte*>(video_x0.data()), vf * sizeof(float)}},
+      {"audio", {Dtype::f32, {model::audio_in, model::audio_streams, g.audio_t},
+                 reinterpret_cast<const std::byte*>(audio_x0.data()), af * sizeof(float)}},
+      {"audio_state", {Dtype::f32, {model::audio_in, model::audio_streams, g.audio_t},
+                       reinterpret_cast<const std::byte*>(audio_st.data()), af * sizeof(float)}},
+  };
+  write_safetensors(state_path, tensors);
+
+  model::Options opts;
+  opts.canvas = state_path;
+  opts.pack = s1_pack;
+  opts.pack.resume_step = 3;
+  tela_inputs eff = in;
+  pipeline::CanvasState canvas;
+  inpaint::CanvasMedia cm;
+  pipeline::prepare_canvas(opts, opts.pack, eff, canvas, cm);
+  check::require(canvas.active && canvas.encoded.audio_latent == audio_x0 && canvas.encoded.audio_state == audio_st &&
+                     canvas.encoded.audio_t == g.audio_t,
+                 "read_latent_canvas round-trips audio and audio_state verbatim");
+
+  Encoded enc2 = enc1;
+  enc2.canvas = canvas.encoded;
+  const model::Request resumed = pack(enc2, eff, opts.pack);
+  check::require(resumed.sigmas == std::vector<float>({0.55f, 0.3f, 0.0f}), "resume_step=3 slices exact sigma tail");
+  check::require(resumed.audio == audio_st, "resume_step=3 carries exact audio_state without re-noising");
+  check::require(resumed.step_noise_audio.size() == 1 && resumed.step_noise_audio[0] == s1_req.step_noise_audio[3],
+                 "resume_step=3 aligns step_noise_audio with pass1[3] for exact same-seed continuity");
+
+  PackSettings locked_pack = opts.pack;
+  locked_pack.audio_mode = AudioMode::locked_latent;
+  const model::Request locked_req = pack(enc2, eff, locked_pack);
+  check::require(locked_req.audio != audio_st && locked_req.mask_audio.size() == af,
+                 "locked_latent ignores audio_state and pins clean audio_latent");
+
+  PackSettings refine_pack = s1_pack;
+  refine_pack.resume_step = 0;
+  refine_pack.denoise = 0.5f;
+  const model::Request refine_req = pack(enc2, eff, refine_pack);
+  check::require(refine_req.audio != audio_st, "denoise refine without resume_step re-noises clean audio");
+
+  Encoded legacy_enc = enc2;
+  legacy_enc.canvas.audio_state.clear();
+  const model::Request legacy_req = pack(legacy_enc, eff, opts.pack);
+  check::require(legacy_req.audio != audio_st && legacy_req.audio.size() == af,
+                 "legacy latent canvas without audio_state still resumes cleanly");
+
+  const std::filesystem::path bad_len = tmp.dir / "bad_audio_state_len.safetensors";
+  std::vector<float> wrong_st(std::size_t(model::audio_in) * model::audio_streams * (g.audio_t + 1), 0.f);
+  const std::pair<std::string, TensorView> bad_tensors[] = {
+      tensors[0], tensors[1],
+      {"audio_state", {Dtype::f32, {model::audio_in, model::audio_streams, g.audio_t + 1},
+                       reinterpret_cast<const std::byte*>(wrong_st.data()), wrong_st.size() * sizeof(float)}},
+  };
+  write_safetensors(bad_len, bad_tensors);
+  opts.canvas = bad_len;
+  check::require(check::error_of([&] { pipeline::prepare_canvas(opts, opts.pack, eff, canvas, cm); })
+                         .find("audio_state") != std::string::npos,
+                 "mismatched audio_state time dimension rejected");
+
+  const std::filesystem::path bad_nan = tmp.dir / "bad_audio_state_nan.safetensors";
+  std::vector<float> nan_st = audio_st;
+  nan_st.back() = std::numeric_limits<float>::quiet_NaN();
+  const std::pair<std::string, TensorView> nan_tensors[] = {
+      tensors[0], tensors[1],
+      {"audio_state", {Dtype::f32, {model::audio_in, model::audio_streams, g.audio_t},
+                       reinterpret_cast<const std::byte*>(nan_st.data()), nan_st.size() * sizeof(float)}},
+  };
+  write_safetensors(bad_nan, nan_tensors);
+  opts.canvas = bad_nan;
+  check::require(check::error_of([&] { pipeline::prepare_canvas(opts, opts.pack, eff, canvas, cm); })
+                         .find("non-finite") != std::string::npos,
+                 "non-finite audio_state rejected");
+
+  check::require(engine::last_audio_state(nullptr).data.empty(), "last_audio_state(nullptr) is empty");
+  tela_engine eng;
+  check::require(engine::last_audio_state(&eng).data.empty(), "last_audio_state(empty) is empty");
+  eng.last_result.audio_state = audio_st;
+  eng.last_result.audio_latent_shape = {model::audio_in, model::audio_streams, g.audio_t, 0};
+  eng.last_result.audio_latent_ndim = 3;
+  const engine::AudioStateView view = engine::last_audio_state(&eng);
+  check::require(view.data.size() == af && view.ndim == 3 && view.shape[2] == g.audio_t &&
+                     view.data.data() == eng.last_result.audio_state.data(),
+                 "last_audio_state exposes populated stepped audio state");
+  eng.last_result.audio_latent_ndim = 5;
+  check::require(engine::last_audio_state(&eng).data.empty(),
+                 "last_audio_state rejects out-of-bounds ndim > shape.size()");
+}
+
 }
 
 int main() {
@@ -755,5 +876,6 @@ int main() {
     test_facefix_crop_and_compositing();
     test_pack_and_modulation_invariants();
     test_common_diff_threshold_and_parse();
+    test_audio_state_stop_resume_roundtrip();
   });
 }

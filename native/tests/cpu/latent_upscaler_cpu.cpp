@@ -3,6 +3,7 @@
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "engine/engine_internal.h"
+#include "engine/inpaint.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "tela/engine.h"
@@ -28,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <string>
 #include <string_view>
@@ -799,19 +801,24 @@ void test_refvsr_probe_autodetect_and_schedule() {
 
   {
     model::LatentUpscalerSpec s = model::parse_latent_upscaler_spec("latent-upscaler", "upsampler.safetensors:x2");
-    require(s.mode == model::LatentUpscaleMode::upscale_only && s.denoise == 0.f && s.refvsr_steps == 2 &&
-                !s.has_explicit_steps && std::abs(s.scale - 2.0f) < 1e-6f,
+    require(s.mode == model::LatentUpscaleMode::upscale_only && s.denoise == 0.f && s.refvsr_steps() == 2 &&
+                s.refine_steps == 0 && std::abs(s.scale - 2.0f) < 1e-6f,
             "plain :x2 defaults before checkpoint probe");
     models::h3::resolve_latent_upscaler_mode(s, true);
-    require(s.mode == model::LatentUpscaleMode::refvsr && std::abs(s.denoise - 0.5f) < 1e-6f && s.refvsr_steps == 2,
+    require(s.mode == model::LatentUpscaleMode::refvsr && std::abs(s.denoise - 0.5f) < 1e-6f && s.refvsr_steps() == 2,
             "spatial_residual checkpoint auto-promotes :x2 to refvsr with denoise=0.5 steps=2");
 
     model::LatentUpscalerSpec s1 = model::parse_latent_upscaler_spec(
         "latent-upscaler", "upsampler.safetensors:denoise=0.4:steps=1:size=1440x2560");
     models::h3::resolve_latent_upscaler_mode(s1, true);
     require(s1.mode == model::LatentUpscaleMode::refvsr && std::abs(s1.denoise - 0.4f) < 1e-6f &&
-                s1.refvsr_steps == 1 && s1.width == 1440 && s1.height == 2560,
+                s1.refvsr_steps() == 1 && s1.width == 1440 && s1.height == 2560,
             "refvsr respects explicit :denoise/:steps/:size");
+
+    model::LatentUpscalerSpec s_refvsr_bad_steps = model::parse_latent_upscaler_spec(
+        "latent-upscaler", "upsampler.safetensors:denoise=0.4:steps=4");
+    require(!error_of([&] { models::h3::resolve_latent_upscaler_mode(s_refvsr_bad_steps, true); }).empty(),
+            "spatial_residual upsampler rejects :steps > 2 instead of silently running 2 steps");
 
     model::LatentUpscalerSpec s_split =
         model::parse_latent_upscaler_spec("latent-upscaler", "upsampler.safetensors:2+1");
@@ -1246,6 +1253,168 @@ void test_partial_audio_lock_matrix() {
   }
 }
 
+void test_unified_refine_modifiers_same_size_and_sampler() {
+  {
+    const auto s =
+        model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:denoise=0.4:steps=6:sampler=euler");
+    require(s.has_checkpoint() && s.active() && !s.same_size, "checkpoint refine flags");
+    require(s.mode == model::LatentUpscaleMode::refine && std::abs(s.denoise - 0.4f) < 1e-6f && s.refine_steps == 6 &&
+                s.stage2_sampler == model::Sampler::euler,
+            "denoise=0.4:steps=6:sampler=euler");
+  }
+  {
+    const auto reordered = model::parse_latent_upscaler_spec(
+        "latent-upscaler", R"(C:\models\up.safetensors:sampler=EULER:steps=4:size=1920x1088:denoise=0.5)");
+    require(reordered.checkpoint.string() == R"(C:\models\up.safetensors)", "Windows drive letter preserved");
+    require(reordered.mode == model::LatentUpscaleMode::refine && std::abs(reordered.denoise - 0.5f) < 1e-6f &&
+                reordered.refine_steps == 4 && reordered.width == 1920 && reordered.height == 1088 &&
+                reordered.stage2_sampler == model::Sampler::euler,
+            "reordered modifiers + Windows drive letter + uppercase sampler");
+  }
+  for (const auto& [name, val] : model::sampler_names) {
+    const std::string spec_str = std::string("none:denoise=0.35:steps=3:sampler=") + std::string(name);
+    const auto s = model::parse_latent_upscaler_spec("latent-upscaler", spec_str);
+    require(s.same_size && !s.has_checkpoint() && s.active() && s.mode == model::LatentUpscaleMode::refine &&
+                s.refine_steps == 3 && s.stage2_sampler == val,
+            std::string("same-size accepts canonical sampler ") + std::string(name));
+  }
+  {
+    const auto s = model::parse_latent_upscaler_spec("latent-upscaler", "none:denoise=0.3");
+    require(s.same_size && !s.has_checkpoint() && s.active() && s.mode == model::LatentUpscaleMode::refine &&
+                s.refine_steps == 0 && !s.stage2_sampler,
+            "none:denoise=0.3 defaults");
+    const auto [w, h] = models::h3::resolve_upscale_target_size(s, 1024, 576);
+    require(w == 1024 && h == 576, "same-size refine preserves source dimensions");
+    model::LatentUpscalerSpec copy = s;
+    models::h3::resolve_latent_upscaler_mode(copy, true);
+    require(copy == s, "resolve_latent_upscaler_mode is a no-op when !has_checkpoint()");
+
+    const auto off = model::parse_latent_upscaler_spec("latent-upscaler", "off:sampler=res_2s:denoise=0.5:steps=2");
+    require(off.same_size && !off.has_checkpoint() && off.active() && off.refine_steps == 2 &&
+                off.stage2_sampler == model::Sampler::res_2s,
+            "off: head with reordered modifiers");
+
+    const std::string_view clear_none[] = {"latent-upscaler=none:denoise=0.3", "latent-upscaler=none"};
+    const auto cleared_none = model::parse(clear_none);
+    require(!cleared_none.latent_upscaler.active() && !cleared_none.latent_upscaler.same_size,
+            "bare latent-upscaler=none clears previous spec");
+    const std::string_view clear_off[] = {"latent-upscaler=none:denoise=0.3", "latent-upscaler=off"};
+    require(!model::parse(clear_off).latent_upscaler.active(), "bare latent-upscaler=off clears previous spec");
+  }
+  {
+    const std::vector<std::string_view> v = {"latent-upscaler=none:denoise=0.3:steps=4:sampler=euler", "steps=8"};
+    const engine::Options common = engine::parse(v);
+    require(error_of([&] { models::h3::family().validate(common); }).empty(),
+            "family().validate accepts same-size refine without any checkpoint file on disk");
+    model::Options mo = model::parse(common);
+    mo.pack.knots = {1.0f, 0.875f, 0.75f, 0.625f, 0.5f, 0.375f, 0.25f, 0.125f, 0.0f};
+    mo.pack.shift_video = 12.f;
+    const model::StepHead head{};
+    const auto plan = models::h3::plan_two_stage_schedule(mo, head);
+    require(plan.active && plan.stage1_knots == mo.pack.knots && plan.stage2_knots.size() == 5 &&
+                std::abs(plan.stage2_knots.front() - 0.3f) < 1e-6f && plan.stage2_knots.back() == 0.f,
+            "same-size refine plans 4 explicit shifted steps");
+    require(models::h3::stage2_audio_mode(model::LatentUpscaleMode::refine, engine::AudioMode::generate, true) ==
+                engine::AudioMode::locked_latent,
+            "same-size refine locks generated audio");
+  }
+  {
+    const model::StepHead head{};
+    const std::string_view base_spec[] = {"latent-upscaler=up.safetensors:2+1"};
+    const std::string_view euler_spec[] = {"latent-upscaler=up.safetensors:2+1:sampler=euler"};
+    const auto plan_base = models::h3::plan_two_stage_schedule(model::parse(base_spec), head);
+    const auto plan_euler = models::h3::plan_two_stage_schedule(model::parse(euler_spec), head);
+    require(plan_base.stage1_knots == plan_euler.stage1_knots &&
+                plan_base.stage2_knots == plan_euler.stage2_knots && plan_base.split_sigma == plan_euler.split_sigma,
+            ":sampler=euler leaves split sigma schedule untouched");
+  }
+  {
+    cli::RenderSpec http_spec;
+    const nlohmann::json ok_body = {{"prompt", "hi"},
+                                    {"latent-upscaler", "none:denoise=0.3:steps=4:sampler=euler"}};
+    require(error_of([&] {
+              cli::parse_spec_json(ok_body, http_spec, cli::SpecPolicy::http_upload, &models::h3::family());
+            }).empty(),
+            "HTTP bare_model_id accepts none:denoise=0.3:steps=4:sampler=euler");
+    cli::RenderSpec bad_http;
+    const nlohmann::json deny_body = {{"prompt", "hi"}, {"stop-preview", "on"}};
+    require(!error_of([&] {
+              cli::parse_spec_json(deny_body, bad_http, cli::SpecPolicy::http_upload, &models::h3::family());
+            }).empty(),
+            "HTTP policy denies stop-preview");
+  }
+
+  for (std::string_view bad : {
+           "",
+           ":denoise=0.3",
+           "  :denoise=0.3",
+           "none",
+           "off",
+           "none:",
+           "none:steps=4",
+           "none:sampler=euler",
+           "none:x2:denoise=0.3",
+           "none:size=1024x1024:denoise=0.3",
+           "none:2+1:denoise=0.3",
+           "none:split=0.5:denoise=0.3",
+           "up.safetensors::denoise=0.3",
+           "up.safetensors:denoise=",
+           "up.safetensors:=0.3",
+           "up.safetensors:unknown=1",
+           "up.safetensors:denoise=0",
+           "up.safetensors:denoise=-0.2",
+           "up.safetensors:denoise=1.5",
+           "up.safetensors:denoise=nan",
+           "up.safetensors:denoise=inf",
+           "up.safetensors:denoise=0.3:denoise=0.4",
+           "up.safetensors:steps=0",
+           "up.safetensors:steps=-1",
+           "up.safetensors:steps=abc",
+           "up.safetensors:steps=4",
+           "up.safetensors:denoise=0.3:steps=0",
+           "up.safetensors:denoise=0.3:steps=-1",
+           "up.safetensors:denoise=0.3:steps=abc",
+           "up.safetensors:denoise=0.3:steps=1001",
+           "up.safetensors:denoise=0.3:steps=4:steps=5",
+           "up.safetensors:2+1:steps=3",
+           "up.safetensors:1001+1",
+           "up.safetensors:sampler=euler",
+           "up.safetensors:x2:sampler=euler",
+           "up.safetensors:2+1:sampler=bogus",
+           "up.safetensors:2+1:sampler=euler:sampler=lcm",
+           "up.safetensors:denoise=0.3:sampler=",
+           R"(C:\models\up.safetensors:denoise=0.3:steps=0)",
+       }) {
+    require(!error_of([&] { (void)model::parse_latent_upscaler_spec("latent-upscaler", bad); }).empty(),
+            std::string("rejected bad latent-upscaler spec: ") + std::string(bad));
+  }
+
+  const std::vector<float> base8{1.0f, 0.875f, 0.75f, 0.625f, 0.5f, 0.375f, 0.25f, 0.125f, 0.0f};
+  auto check_sched = [&](float denoise, float shift, int override_steps, std::size_t want_knots) {
+    const std::vector<float> knots = engine::inpaint::denoise_sigmas(base8, denoise, shift, override_steps);
+    require(knots.size() == want_knots, std::format("override {} -> {} knots", override_steps, want_knots));
+    require(std::abs(knots.front() - denoise) < 1e-6f, "schedule starts at denoise sigma");
+    require(std::abs(knots.back()) < 1e-6f, "schedule ends at zero");
+    for (std::size_t i = 1; i < knots.size(); ++i)
+      require(knots[i] < knots[i - 1], "schedule is strictly decreasing");
+    return knots;
+  };
+  const std::vector<float> reused = check_sched(0.3f, 1.0f, 0, 4);
+  require(reused[1] == 0.25f && reused[2] == 0.125f, "default refine reuses stage-1 knots below denoise");
+  for (int st : {1, 2, 4, 5, 12}) {
+    check_sched(0.3f, 1.0f, st, std::size_t(st) + 1);
+    check_sched(0.3f, 12.0f, st, std::size_t(st) + 1);
+  }
+  const std::vector<float> s_refvsr = model::refvsr_sigma_schedule(0.5f, 2, 12.0f);
+  const std::vector<float> s_den = check_sched(0.5f, 12.0f, 2, 3);
+  for (std::size_t i = 0; i < 3; ++i)
+    require(std::abs(s_den[i] - s_refvsr[i]) < 1e-6f, "denoise_sigmas matches refvsr_sigma_schedule");
+  require(!error_of([&] { (void)engine::inpaint::denoise_sigmas(base8, 0.3f, 1.0f, -1); }).empty(),
+          "negative steps_override rejected");
+  require(!error_of([&] { (void)engine::inpaint::denoise_sigmas(base8, 0.3f, 0.0f, 4); }).empty(),
+          "non-positive shift_video rejected");
+}
+
 }
 
 int main() {
@@ -1258,5 +1427,6 @@ int main() {
   test_refvsr_probe_autodetect_and_schedule();
   test_refvsr_framing_and_ref_sizing();
   test_partial_audio_lock_matrix();
+  test_unified_refine_modifiers_same_size_and_sampler();
   return 0;
 }

@@ -286,6 +286,10 @@ void check_pieces(const Encoded& e, const Geometry& g, AudioMode audio_mode) {
         (g.audio_t <= 0 || e.canvas.audio_t != g.audio_t ||
          e.canvas.audio_latent.size() != std::size_t(audio_in) * audio_streams * g.audio_t))
       refuse("the canvas audio latent shape does not match audio_t " + std::to_string(g.audio_t));
+    if (!e.canvas.audio_state.empty() &&
+        (g.audio_t <= 0 || e.canvas.audio_t != g.audio_t ||
+         e.canvas.audio_state.size() != std::size_t(audio_in) * audio_streams * g.audio_t))
+      refuse("the canvas audio_state shape does not match audio_t " + std::to_string(g.audio_t));
   } else if (!e.canvas.init_latent.empty()) {
     refuse("the canvas init_latent requires a canvas latent");
   }
@@ -714,17 +718,22 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   r.diff_diffusion = !settings.is_lock_video && !r.mask_video.empty() &&
                      (settings.diff_diffusion == DiffDiffusion::on ||
                       (settings.diff_diffusion == DiffDiffusion::auto_ && inpaint::has_soft_mask(r.mask_video)));
+  const bool resume_audio_state =
+      settings.resume_step > 0 && eff_audio == AudioMode::generate && !e.canvas.audio_state.empty();
   const std::vector<float>& video_init =
       (!e.canvas.empty() && !e.canvas.init_latent.empty()) ? e.canvas.init_latent : r.clean_video;
   r.video = noise_scaling(r.sigmas.front(), r.noise_video, video_init);
-  if (audio_floats > 0) r.audio = noise_scaling(r.sigmas.front(), r.noise_audio, r.clean_audio);
+  if (audio_floats > 0)
+    r.audio = resume_audio_state ? e.canvas.audio_state : noise_scaling(r.sigmas.front(), r.noise_audio, r.clean_audio);
 
   r.sampler = settings.sampler;
   r.guidance = settings.guidance;
   const int noises = model::noise_count(settings.sampler, r.sigmas);
+  const int audio_noise_offset = resume_audio_state ? settings.resume_step : 0;
   for (int i = 0; i < noises; ++i) {
     r.step_noise_video.push_back(normal(video_floats, seed, step_noise_stream + 2 * i));
-    if (audio_floats > 0) r.step_noise_audio.push_back(normal(audio_floats, seed, step_noise_stream + 2 * i + 1));
+    if (audio_floats > 0)
+      r.step_noise_audio.push_back(normal(audio_floats, seed, step_noise_stream + 2 * (audio_noise_offset + i) + 1));
     else r.step_noise_audio.emplace_back();
   }
   if (allow_cfg) set_cfg_fields(r, e, inputs.cfg_scale);

@@ -99,6 +99,7 @@ struct RenderResult {
   int latent_h = 0;
   int latent_w = 0;
   std::vector<float> audio_latent;
+  std::vector<float> audio_state;
   std::array<int, 4> audio_latent_shape{};
   int audio_latent_ndim = 0;
   int is_cache_hit = 0;

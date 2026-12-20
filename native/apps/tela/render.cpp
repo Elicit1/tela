@@ -32,6 +32,7 @@ struct RenderCli {
   RefBundle refs;
   std::vector<fs::path> batch_guides;
   fs::path output;
+  fs::path stop_preview;
   std::string request, name, shots, from;
   bool has_prompt = false;
   bool has_name = false;
@@ -109,6 +110,13 @@ void write_latent_output(const tela_engine* eng, const tela_outputs& out, const 
     tensors.emplace_back("audio", TensorView{Dtype::f32, std::move(ashape),
                                              reinterpret_cast<const std::byte*>(audio_data),
                                              audio_floats * sizeof(float)});
+  }
+  const engine::AudioStateView audio_state = engine::last_audio_state(eng);
+  if (!audio_state.data.empty() && audio_state.ndim > 0 && audio_state.ndim <= int(audio_state.shape.size())) {
+    std::vector<std::int64_t> sshape(audio_state.shape.begin(), audio_state.shape.begin() + audio_state.ndim);
+    tensors.emplace_back("audio_state", TensorView{Dtype::f32, std::move(sshape),
+                                                   reinterpret_cast<const std::byte*>(audio_state.data.data()),
+                                                   audio_state.data.size() * sizeof(float)});
   }
   std::vector<std::pair<std::string, std::string>> meta = {{"format", "tela_av_latent_v1"}};
   if (spec.family && *spec.family) meta.emplace_back("family", spec.family);
@@ -266,6 +274,10 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     } else if (norm == "preview-scale") {
       cli.preview_scale = parse_flag_float(key, cur.need(key, eq));
       if (cli.preview_scale < 0.5f || cli.preview_scale > 4.0f) usage("--preview-scale must be in [0.5, 4]");
+    } else if (norm == "stop-preview") {
+      cli.stop_preview = parse::path_from_utf8(cur.need(key, eq));
+      if (ascii_lower(parse::utf8_from_path(cli.stop_preview.extension())) != ".mp4")
+        usage("--stop-preview writes a video preview and needs a .mp4 path");
     } else if (norm == "metadata") {
       try { cli.metadata = parse_metadata_mode(cur.need(key, eq)); }
       catch (const std::exception& e) { usage(e.what()); }
@@ -315,6 +327,9 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   if (has_save_request && !cli.request.empty()) usage("--save-request cannot be combined with --request");
   if (has_save_request && !cli.shots.empty()) usage("--save-request cannot be combined with --shots");
   if (has_save_request && !cli.batch_guides.empty()) usage("--save-request cannot be combined with --guides");
+  if (!cli.stop_preview.empty() && !cli.request.empty()) usage("--stop-preview cannot be combined with --request");
+  if (!cli.stop_preview.empty() && !cli.shots.empty()) usage("--stop-preview cannot be combined with --shots");
+  if (!cli.stop_preview.empty() && !cli.batch_guides.empty()) usage("--stop-preview cannot be combined with --guides");
   if (!cli.batch_guides.empty() && !cli.refs.guides.empty()) usage("--guides cannot be combined with video --ref");
   if (cli.spec.width > 0 && cli.spec.height == 0) usage("--width requires --height");
   if (cli.spec.height > 0 && cli.spec.width == 0) usage("--height requires --width");
@@ -432,8 +447,23 @@ ProbedCliTarget probe_cli_target(const std::vector<std::string>& options) {
   return out;
 }
 
+void validate_stop_preview_cli(const RenderCli& cli) {
+  if (cli.stop_preview.empty()) return;
+  if (!is_latent_output_ext(cli.output))
+    throw std::runtime_error("--stop-preview decodes the early-stop x0, so -o must stay a <path.safetensors>");
+  if (is_inactive_latent_only_val(find_option_value(cli.spec.options, "stop-after-step")))
+    throw std::runtime_error("--stop-preview needs --stop-after-step <k>");
+  if (is_decode_disabled(cli.spec.options))
+    throw std::runtime_error("--stop-preview needs the VAE decode that --decode=off turns off");
+  if (!dub_source_video(cli.spec.options).empty())
+    throw std::runtime_error("--stop-preview cannot be combined with --dub");
+  if (cli.spec.frames == 1)
+    throw std::runtime_error("--stop-preview requires video generation (--frames >= 5)");
+}
+
 void run_dry_run(const RenderCli& cli) {
   const fetch::ScopedOffline no_fetch;
+  validate_stop_preview_cli(cli);
   const ProbedCliTarget target = probe_cli_target(cli.spec.options);
   const bool need_prompt = target.probed ? target.probed->spec.requires_prompt : !target.standalone_upscaler;
 
@@ -452,6 +482,7 @@ void run_dry_run(const RenderCli& cli) {
 
   std::vector<std::string> dry_opts = cli.spec.options;
   if (cli.refs.has_prompt_refs()) dry_opts.push_back("prompt-refs=" + prompt_refs_value(cli.refs));
+  if (!cli.stop_preview.empty()) dry_opts.push_back("stop-preview=on");
   std::vector<std::string_view> views;
   views.reserve(dry_opts.size());
   for (const std::string& o : dry_opts) views.emplace_back(o);
@@ -500,6 +531,7 @@ void run_dry_run(const RenderCli& cli) {
       {"metadata", metadata_mode_name(cli.metadata)},
       {"shots_count", shots.size()},
   };
+  if (!cli.stop_preview.empty()) plan["stop_preview"] = parse::utf8_from_path(cli.stop_preview);
 
   // #242: echo the parsed per-shot text so a dry run can prove that non-ASCII
   // prompts survived CLI parsing byte-for-byte. Before the path_from_utf8()
@@ -683,6 +715,7 @@ void run_clips(const RenderCli& cli) {
   const bool is_latent_out = is_latent_output_ext(cli.output);
   if (const std::string lkey = active_latent_only_key(cli.spec.options); !lkey.empty() && !is_latent_out)
     throw std::runtime_error("--" + lkey + " outputs latents and requires -o <path.safetensors>");
+  validate_stop_preview_cli(cli);
   if (is_decode_disabled(cli.spec.options) && !is_latent_out)
     throw std::runtime_error("--decode=off outputs latents and requires -o <path.safetensors>");
   const bool is_upscaler = pre_target.standalone_upscaler || (pre_probed && pre_probed->spec.is_upscaler);
@@ -709,6 +742,8 @@ void run_clips(const RenderCli& cli) {
     engine::require_media_tool("ffmpeg", cli.output.empty()
                                              ? "output " + parse::utf8_from_path(planned_out.filename())
                                              : "-o " + parse::utf8_from_path(cli.output));
+  if (!cli.stop_preview.empty())
+    engine::require_media_tool("ffmpeg", "--stop-preview " + parse::utf8_from_path(cli.stop_preview));
   const std::vector<std::string> refmods = collect_asset_values(cli.spec.options, "refmods");
 
   auto make_fields = [&](std::size_t idx, const engine::RenderMeta& meta, int w, int h, int frames) {
@@ -737,7 +772,9 @@ void run_clips(const RenderCli& cli) {
   if (init_refs.has_prompt_refs()) engine_options.push_back("prompt-refs=" + prompt_refs_value(init_refs));
   if (run_count == 1 && !has_option_key(engine_options, "one-shot") && !has_option_key(engine_options, "oneshot"))
     engine_options.push_back("one-shot=on");
-  if (is_latent_out && !has_option_key(engine_options, "decode")) engine_options.push_back("decode=off");
+  if (is_latent_out && cli.stop_preview.empty() && !has_option_key(engine_options, "decode"))
+    engine_options.push_back("decode=off");
+  if (!cli.stop_preview.empty()) engine_options.push_back("stop-preview=on");
 
   std::unique_ptr<PreviewHud> open_hud;
   if (is_preview_enabled(requested_preview_mode(engine_options), 2))
@@ -798,6 +835,16 @@ void run_clips(const RenderCli& cli) {
         write_latent_output(engine.handle, out, out_meta, dst, embed_json);
         reserved->commit();
         if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
+        if (!cli.stop_preview.empty()) {
+          if (!out.frames)
+            throw std::runtime_error("--stop-preview decoded no frames from the early-stop x0");
+          const output_name::Spec preview_spec{cli.stop_preview, {}, {}, false, output_name::overwrite_enabled()};
+          const output_name::Fields preview_fields = make_fields(i, meta, out.width, out.height, out.frame_count);
+          auto preview_reserved = output_name::reserve(preview_spec, preview_fields);
+          write_output_media(out, preview_reserved.path(), cli.spec.video_encode, fps, {}, {});
+          preview_reserved.commit();
+          log("saved", parse::utf8_from_path(preview_reserved.path()));
+        }
       } else {
         if (!out.frames && !(out.audio && out.audio_samples > 0) && out.latent)
           throw std::runtime_error(

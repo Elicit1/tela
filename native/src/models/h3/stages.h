@@ -105,6 +105,7 @@ struct Canvas {
   std::vector<float> init_latent;
   std::vector<float> mask;
   std::vector<float> audio_latent;
+  std::vector<float> audio_state;
   int t = 0, h = 0, w = 0;
   int audio_t = 0;
   bool empty() const noexcept { return latent.empty(); }

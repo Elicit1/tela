@@ -5,6 +5,7 @@
 #include "engine/options.h"
 #include "gpu/profile.h"
 #include "lora/lora.h"
+#include "models/common/sampler.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/refmod.h"
 #include "models/h3/stages.h"
@@ -14,6 +15,7 @@
 #include <atomic>
 #include <cstddef>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -47,13 +49,16 @@ struct LatentUpscalerSpec {
   Mode mode = Mode::upscale_only;
   int stage1_steps = 0;
   int stage2_steps = 0;
+  int refine_steps = 0;
   float split_sigma = 0.f;
   float denoise = 0.f;
-  int refvsr_steps = 2;
-  bool has_explicit_steps = false;
   float scale = 2.0f;
   int width = 0, height = 0;
-  bool active() const noexcept { return !checkpoint.empty(); }
+  bool same_size = false;
+  std::optional<Sampler> stage2_sampler;
+  bool has_checkpoint() const noexcept { return !checkpoint.empty(); }
+  bool active() const noexcept { return has_checkpoint() || same_size; }
+  int refvsr_steps() const noexcept { return refine_steps > 0 ? refine_steps : 2; }
   bool operator==(const LatentUpscalerSpec&) const = default;
 };
 
@@ -83,6 +88,7 @@ struct Options : engine::Options {
   std::filesystem::path dwd_adapter;
   LatentUpscalerSpec latent_upscaler;
   int stop_after_step = 0;
+  bool stop_preview = false;
   std::filesystem::path save_request;
   std::filesystem::path plato_key;
   std::filesystem::path first_frame;
@@ -103,6 +109,9 @@ struct Options : engine::Options {
   plan::Settings attention;
   engine::PackSettings pack;
   engine::CodecOpsdSettings codec_opsd;
+
+  bool skips_decode() const noexcept { return !is_decode || (stop_after_step > 0 && !stop_preview); }
+  bool uses_dwd() const noexcept { return !dwd_adapter.empty() && stop_after_step == 0; }
 };
 
 std::filesystem::path find_default_checkpoint(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4 = false);

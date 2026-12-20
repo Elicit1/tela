@@ -182,7 +182,7 @@ void check_files(const model::Options& opts, bool check_render_inputs = false) {
     engine::check_file(opts.dwd_adapter, "DWD adapter");
     model::SolH3DWDHead::validate(opts.dwd_adapter);
   }
-  if (opts.latent_upscaler.active()) {
+  if (opts.latent_upscaler.has_checkpoint()) {
     engine::check_file(opts.latent_upscaler.checkpoint, "latent_upscaler");
     model::LatentUpscaler::probe(opts.latent_upscaler.checkpoint);
   }
@@ -266,7 +266,7 @@ model::Options resolve_options(model::Options options, bool query_gpu = true, bo
     static constexpr std::string_view k_dwd_folders[2] = {"diffusion_models", "loras"};
     options.dwd_adapter = parse::resolve_model(options.dwd_adapter, k_dwd_folders, roots, "dwd_adapter", true, emit_log);
   }
-  if (options.latent_upscaler.active()) {
+  if (options.latent_upscaler.has_checkpoint()) {
     options.latent_upscaler.checkpoint = parse::resolve_model(
         options.latent_upscaler.checkpoint, "latent_upscale_models", roots, "latent_upscaler", true, emit_log);
     engine::check_file(options.latent_upscaler.checkpoint, "latent_upscaler");
@@ -726,11 +726,12 @@ class H3Pipeline final : public engine::Pipeline {
     ensure_dit_loaded(stream, fn, ctx);
     if (fn) s.relay.base.resident_blocks = model_.resident_blocks;
 
-    const bool skip_decode = !options_.is_decode || options_.stop_after_step > 0;
+    const bool skip_decode = options_.skips_decode();
     auto start_decode_prefetch = [&]() -> engine::Codecs::PrefetchGuard {
       if (in.request || skip_decode) return {};
       std::vector<engine::Stage> stages;
-      if (!s.eff_pack.is_lock_video && s.request.dwd_adapter.empty() && options_.dwd_adapter.empty())
+      if (!s.eff_pack.is_lock_video && (s.request.dwd_adapter.empty() || s.request.stop_after_step > 0) &&
+          !options_.uses_dwd())
         stages.push_back((s.request.video_t == 1 && !options_.image_vae.empty()) ? engine::Stage::image_dec
                                                                                 : engine::Stage::video_dec);
       if (s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) stages.push_back(engine::Stage::audio_dec);
@@ -775,6 +776,7 @@ class H3Pipeline final : public engine::Pipeline {
         const float inv = 1.f / s.request.audio_scale;
         for (float& v : out.audio_latent) v *= inv;
       }
+      if (!dit_result.audio_state.empty()) out.audio_state = std::move(dit_result.audio_state);
       out.audio_latent_shape = {model::audio_in, model::audio_streams, s.request.audio_t, 0};
       out.audio_latent_ndim = 3;
     }
@@ -1119,9 +1121,9 @@ class H3Pipeline final : public engine::Pipeline {
     const plan::Settings win_attn = s.wplan.is_windowed() ? model::windowed_attention(s.eff_attn) : s.eff_attn;
     if (s.wplan.is_windowed() && !(win_attn == s.eff_attn))
       log("[tela:perf]", "event=windowed_cache_disable reason=windowed impact=reuse_ref_and_step_cache_off");
+    const bool has_dwd = !s.request.dwd_adapter.empty() && s.request.stop_after_step == 0;
     const std::size_t stage_bytes =
-        (s.wplan.is_windowed() || in.request || !s.request.dwd_adapter.empty() || !options_.is_decode ||
-         options_.stop_after_step > 0 || s.two_stage.active)
+        (s.wplan.is_windowed() || in.request || has_dwd || options_.skips_decode() || s.two_stage.active)
             ? 0
             : ensure_codecs().decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
                                                    s.request.audio_t, s.eff_pack.audio_mode, s.eff_pack.audio_window,
@@ -1336,7 +1338,7 @@ class H3Pipeline final : public engine::Pipeline {
 
 void validate_options(const engine::Options& common) {
   model::Options parsed = model::parse(common, false);
-  if (parsed.latent_upscaler.active()) {
+  if (parsed.latent_upscaler.has_checkpoint()) {
     const auto roots = parse::model_search_roots(parsed.has_explicit_models ? parsed.models : fs::path{});
     const fs::path resolved = parse::resolve_model(parsed.latent_upscaler.checkpoint, "latent_upscale_models", roots,
                                                    "latent_upscaler", false, false);

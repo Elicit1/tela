@@ -1431,6 +1431,58 @@ TEST_NOINLINE void test_quant_parsing() {
   require(preset_error("quant=vae-video-enc=fp16\nquant=attn-dense=int8\n").empty(), "quant works in preset files");
 }
 
+void test_stop_preview_options() {
+  const engine::Family* h3 = nullptr;
+  for (const engine::Family& f : engine::families()) {
+    if (std::string_view(f.name) == "h3") h3 = &f;
+  }
+  const engine::OptionDef* stop_preview = h3 ? engine::find_option("stop-preview", h3) : nullptr;
+  require(stop_preview != nullptr && stop_preview->role == engine::OptionRole::latent_only &&
+              stop_preview->http == engine::HttpPolicy::deny,
+          "stop-preview is registered as a latent-only, HttpPolicy::deny option");
+  const model::Options stopped_only = parse({"stop-after-step=2"});
+  require(stopped_only.stop_after_step == 2 && !stopped_only.stop_preview && stopped_only.skips_decode(),
+          "stop-after-step without stop-preview skips decode");
+  const model::Options stopped = parse({"stop-after-step=2", "stop-preview=on"});
+  require(stopped.stop_after_step == 2 && stopped.stop_preview && !stopped.skips_decode(),
+          "stop-preview opts early stop back into decode and scratch accounting");
+  const model::Options stopped_common =
+      model::parse(engine::parse(std::vector<std::string_view>{"stop-after-step=2", "stop-preview=on"}));
+  require(stopped_common.stop_after_step == 2 && stopped_common.stop_preview && !stopped_common.skips_decode(),
+          "engine::Options -> model::parse path preserves stop-preview and skips_decode() == false");
+  const model::Options preview_off = parse({"stop-preview=off"});
+  require(!preview_off.stop_preview && !preview_off.skips_decode(),
+          "stop-preview=off keeps default and needs no early stop");
+  expect_rejected("stop-preview=on", "stop-preview");
+  require(!check::error_of([&] {
+            (void)model::parse(engine::parse(std::vector<std::string_view>{"stop-preview=on"}));
+          }).empty(),
+          "engine::Options parse rejects stop-preview=on without stop-after-step");
+  require(!check::error_of([&] {
+            (void)parse({"stop-after-step=2", "stop-preview=on", "decode=off"});
+          }).empty(),
+          "model::parse rejects stop-preview=on with decode=off");
+  require(!check::error_of([&] {
+            (void)model::parse(
+                engine::parse(std::vector<std::string_view>{"stop-after-step=2", "stop-preview=on", "decode=off"}));
+          }).empty(),
+          "engine::Options parse rejects stop-preview=on with decode=off");
+  require(parse({"dwd-adapter=dwd.safetensors"}).uses_dwd() && !parse({}).uses_dwd(),
+          "uses_dwd reflects active dwd-adapter without early stop");
+  for (const std::vector<std::string_view>& bad_combo : std::initializer_list<std::vector<std::string_view>>{
+           {"stop-after-step=2", "dwd-adapter=dwd.safetensors"},
+           {"stop-after-step=2", "stop-preview=on", "dwd-adapter=dwd.safetensors"},
+           {"stop-after-step=2", "remake=on"},
+           {"stop-after-step=2", "dub=clip.mp4"},
+           {"stop-after-step=2", "stop-preview=on", "dub=clip.mp4"},
+       }) {
+    require(!check::error_of([&] { (void)parse(bad_combo); }).empty(),
+            "model::parse rejects incompatible stop-after-step combination");
+    require(!check::error_of([&] { (void)model::parse(engine::parse(bad_combo)); }).empty(),
+            "engine::Options -> model::parse rejects incompatible stop-after-step combination");
+  }
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1475,6 +1527,7 @@ int main(int argc, char** argv) {
                 codecs.video_vae_decode == "dec.safetensors" && codecs.audio_vae == "aud.safetensors" &&
                 codecs.tokenizer == "/tmp/tok" && !codecs.is_cache,
             "codec path overrides and encode-cache=off");
+    test_stop_preview_options();
     expect_rejected("text-encoder=", "text-encoder");
     expect_rejected("video-vae=", "video-vae");
     expect_rejected("video-vae-decode=", "video-vae-decode");

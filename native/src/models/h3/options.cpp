@@ -406,11 +406,13 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
   } else if (key == "dwd-adapter") {
     set_opt_path(options.dwd_adapter, key, value);
   } else if (key == "latent-upscaler") {
-    const std::string low = ascii_lower(value);
+    const std::string low = ascii_lower(trim(value));
     if (low == "off" || low == "none") options.latent_upscaler = {};
     else options.latent_upscaler = parse_latent_upscaler_spec(key, value);
   } else if (key == "stop-after-step") {
     options.stop_after_step = parse_nonneg_int(key, value);
+  } else if (key == "stop-preview") {
+    options.stop_preview = toggle(key, value);
   } else if (key == "save-request") {
     set_opt_path(options.save_request, key, value);
     if (!options.save_request.empty() &&
@@ -651,6 +653,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
       {"latent-upscaler", K::model_asset, H::bare_model_id, R::none, "latent_upscale_models", false, false, true},
       {"stop-after-step", K::integer, H::deny, R::latent_only},
+      {"stop-preview", K::flag, H::deny, R::latent_only},
       {"save-request", K::host_path, H::deny},
       {"resume-step", K::integer, H::allow},
       {"plato-key", K::model_asset, H::deny, R::none, "plato_keys"},
@@ -704,14 +707,19 @@ std::span<const engine::OptionDef> option_defs() noexcept {
 }
 
 LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_view value) {
+  constexpr int k_max_stage_steps = 1000;
   if (value.empty())
     fail(key, value,
-         "wanted <name|path|off>[:<S1>+<S2>][:split=<sigma>][:size=<WxH>|x<scale>][:denoise=<d>][:steps=<1|2>]");
+         "wanted <name|path|off>[:<S1>+<S2>][:split=<sigma>][:size=<WxH>|x<scale>][:denoise=<d>][:steps=<n>]"
+         "[:sampler=<name>], or none:denoise=<d>[:steps=<n>][:sampler=<name>] for a same-size refine");
   const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
-  if (tokens.empty() || tokens[0].empty()) fail(key, value, "missing latent upscaler checkpoint before ':'");
+  const std::string_view head_raw = tokens.empty() ? std::string_view{} : trim(tokens[0]);
+  if (head_raw.empty()) fail(key, value, "missing latent upscaler checkpoint before ':'");
 
   LatentUpscalerSpec spec;
-  spec.checkpoint = parse::path_from_utf8(tokens[0]);
+  const std::string head = ascii_lower(head_raw);
+  if (head == "none" || head == "off") spec.same_size = true;
+  else spec.checkpoint = parse::path_from_utf8(head_raw);
   bool has_split_steps = false, has_split_sigma = false, has_denoise = false, has_scale = false, has_size = false;
   bool has_steps = false;
 
@@ -722,18 +730,23 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
     if (eq == std::string_view::npos) {
       const std::size_t plus = tok.find('+');
       if (plus != std::string_view::npos) {
+        if (spec.same_size)
+          fail(key, value, "same-size refine (none) cannot use :<S1>+<S2>; pass :denoise=<d>[:steps=<n>][:sampler=<name>]");
         if (has_split_steps) fail(key, value, "duplicate <S1>+<S2> modifier");
         if (plus == 0 || plus + 1 == tok.size() || tok.find('+', plus + 1) != std::string_view::npos)
           fail(key, value, "wanted <S1>+<S2> with positive integers (e.g. :2+1 or :3+1)");
         const int s1 = number<int>(key, value, tok.substr(0, plus));
         const int s2 = number<int>(key, value, tok.substr(plus + 1));
-        if (s1 < 1 || s2 < 1) fail(key, value, "stage steps <S1>+<S2> must both be >= 1");
+        if (s1 < 1 || s2 < 1 || s1 > k_max_stage_steps || s2 > k_max_stage_steps)
+          fail(key, value, "stage steps <S1>+<S2> must both be in [1, 1000]");
         spec.stage1_steps = s1;
         spec.stage2_steps = s2;
         has_split_steps = true;
         continue;
       }
       if ((tok[0] == 'x' || tok[0] == 'X') && tok.size() > 1) {
+        if (spec.same_size)
+          fail(key, value, "same-size refine (none) does not scale; drop the :x<scale> modifier");
         if (has_scale || has_size) fail(key, value, "cannot specify multiple scale/size modifiers");
         spec.scale = positive<float>(key, value, tok.substr(1));
         has_scale = true;
@@ -741,7 +754,7 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       }
       fail(key, value,
            "unknown modifier '" + std::string(tok) +
-               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, or :steps=<1|2>)");
+               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, :steps=<n>, or :sampler=<name>)");
     }
     if (eq == 0 || eq + 1 == tok.size())
       fail(key, value, "modifier '" + std::string(tok) + "' must have non-empty key and value");
@@ -749,6 +762,8 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
     std::replace(mk.begin(), mk.end(), '_', '-');
     const std::string_view mv = tok.substr(eq + 1);
     if (mk == "split") {
+      if (spec.same_size)
+        fail(key, value, "same-size refine (none) cannot use :split=<sigma>; pass :denoise=<d>[:steps=<n>][:sampler=<name>]");
       if (has_split_sigma) fail(key, value, "duplicate split modifier");
       const float s = number<float>(key, value, mv);
       if (!(s > 0.f && s < 1.f)) fail(key, value, "split sigma must be in (0, 1)");
@@ -763,11 +778,12 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
     } else if (mk == "steps") {
       if (has_steps) fail(key, value, "duplicate steps modifier");
       const int st = number<int>(key, value, mv);
-      if (st != 1 && st != 2) fail(key, value, "steps must be 1 or 2");
-      spec.refvsr_steps = st;
-      spec.has_explicit_steps = true;
+      if (st < 1 || st > k_max_stage_steps) fail(key, value, "steps must be in [1, 1000]");
+      spec.refine_steps = st;
       has_steps = true;
     } else if (mk == "size") {
+      if (spec.same_size)
+        fail(key, value, "same-size refine (none) does not rescale; drop the :size=WxH modifier");
       if (has_size || has_scale) fail(key, value, "cannot specify multiple scale/size modifiers");
       const std::size_t x = mv.find_first_of("xX");
       if (x == std::string_view::npos || x == 0 || x + 1 == mv.size() || mv.find_first_of("xX", x + 1) != std::string_view::npos)
@@ -779,16 +795,26 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       spec.width = w;
       spec.height = h;
       has_size = true;
+    } else if (mk == "sampler") {
+      if (spec.stage2_sampler) fail(key, value, "duplicate sampler modifier");
+      spec.stage2_sampler = named(key, value, sampler_names, ascii_lower(mv));
     } else {
-      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, steps, or size)");
+      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, steps, size, or sampler)");
     }
   }
   if (has_split_steps && has_denoise) fail(key, value, "cannot combine :<S1>+<S2> with :denoise=<d>");
-  if (has_split_steps && has_steps) fail(key, value, "cannot combine :<S1>+<S2> with :steps=<1|2>");
+  if (has_split_steps && has_steps) fail(key, value, "cannot combine :<S1>+<S2> with :steps=<n>");
   if (has_split_sigma && !has_split_steps) fail(key, value, ":split=<sigma> requires :<S1>+<S2>");
+  if (spec.same_size && !has_denoise)
+    fail(key, value, "same-size refine needs :denoise=<d> (e.g. --latent-upscaler none:denoise=0.3)");
+  if (has_steps && !has_denoise && spec.refine_steps != 1 && spec.refine_steps != 2)
+    fail(key, value, "steps must be 1 or 2 unless :denoise=<d> selects the refine pass");
   if (has_split_steps) spec.mode = LatentUpscaleMode::split;
   else if (has_denoise) spec.mode = LatentUpscaleMode::refine;
   else spec.mode = LatentUpscaleMode::upscale_only;
+  if (spec.stage2_sampler && spec.mode == LatentUpscaleMode::upscale_only)
+    fail(key, value,
+         ":sampler=<name> overrides the refine pass only; add :<S1>+<S2> or :denoise=<d> so a second pass exists");
   return spec;
 }
 
@@ -1009,6 +1035,26 @@ void check_spectral(const Options& options) {
         "sampler");
 }
 
+namespace {
+
+void check_early_stop(const Options& options) {
+  if (options.stop_after_step > 0) {
+    if (!options.dwd_adapter.empty())
+      throw engine::ValidationError("stop-after-step: cannot be combined with --dwd-adapter", "stop-after-step");
+    if (options.pack.is_remake)
+      throw engine::ValidationError("stop-after-step: cannot be combined with --remake", "stop-after-step");
+    if (options.pack.is_lock_video || !options.dub.empty())
+      throw engine::ValidationError("stop-after-step: cannot be combined with --dub", "stop-after-step");
+  }
+  if (!options.stop_preview) return;
+  if (options.stop_after_step == 0)
+    throw engine::ValidationError("stop-preview: needs an early stop, pass --stop-after-step <k>", "stop-preview");
+  if (!options.is_decode)
+    throw engine::ValidationError("stop-preview: cannot be combined with --decode=off", "stop-preview");
+}
+
+}
+
 Options parse(const engine::Options& common, bool dedupe_loras) {
   Options opts;
   ParseState state;
@@ -1048,6 +1094,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
   if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;
   if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
   opts.is_oneshot = common.is_oneshot;
+  check_early_stop(opts);
   check_spectral(opts);
   return opts;
 }
@@ -1056,6 +1103,7 @@ Options parse(std::span<const std::string_view> pairs, Options options) {
   ParseState state;
   for (const std::string_view pair : pairs) apply_h3_pair(options, pair, state);
   engine::dedupe_loras(options.loras, options.auto_preset_lora_count, false);
+  check_early_stop(options);
   return options;
 }
 

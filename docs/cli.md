@@ -533,15 +533,35 @@ tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:6+2:size=1920x1088 \
   --prompt @prompt.txt -o out_1920x1088.mp4
 
-# Modifiers (`--latent-upscaler <name|path|off>[:<modifier>...]`, all optional):
+# Refine pass with an explicit step count and stage-2 sampler override (stage 1 keeps --steps / --sampler):
+tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on --sampler lcm \
+  --size 960x544 --frames 209 --steps 8 --audio generate --seed 777 \
+  --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:denoise=0.3:steps=4:sampler=euler \
+  --prompt @prompt.txt -o out_refined.mp4
+
+# Same-size refine pass (no upscaler checkpoint loaded; stage 2 refines the stage-1 latent in place):
+tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on \
+  --size 960x544 --frames 209 --steps 8 --audio generate --seed 777 \
+  --latent-upscaler none:denoise=0.3:steps=4:sampler=euler \
+  --prompt @prompt.txt -o out_same_size_refined.mp4
+
+# Modifiers (`--latent-upscaler <name|path|none>[:<modifier>...]`, all optional and order-independent):
 #   :<S1>+<S2>      split mode: S1 steps at --size, latent lift, S2 steps at the lifted size.
 #                   --steps must equal S1+S2 (or match the --knots count).
 #   :size=<WxH>     lifted latent size, both multiples of 32 (default: scale from :x<scale>, else upscale-only)
 #   :x<scale>       scale factor instead of an absolute WxH target
 #   :split=<sigma>  override the split sigma (needs :<S1>+<S2>; must be below the stage-1 final sigma)
 #   :denoise=<d>    refine mode denoise strength, or start sigma in (0, 1] for TaoMate-RefVSR (default 0.5)
-#   :steps=<1|2>    Euler step count for TaoMate-RefVSR upsamplers (default 2)
-#   off | none      disable
+#   :steps=<n>      step count: 1|2 for TaoMate-RefVSR upsamplers (default 2); with :denoise it resamples
+#                   n shifted refine steps (default: reuse the stage-1 knots below :denoise)
+#   :sampler=<name> stage-2 solver override: stage 1 keeps --sampler, stage 2 runs <name>
+#                   (needs :<S1>+<S2> or :denoise=<d>; leaves the sigma schedule unchanged)
+#   none:denoise=<d>[:steps=<n>][:sampler=<name>]
+#                   same-size refine in place with no upscaler weights loaded
+#                   (:x<scale>, :size=, :<S1>+<S2>, and :split= are rejected)
+#   off | none      disable (bare `none`/`off` clears; `none:denoise=<d>` activates same-size refine)
 # Split mode cannot be combined with --denoise < 1.0, --dwd-adapter, --remake, --audio START-END,
 # --stop-after-step or --resume-step.
 # Split mode stops stage 1 at S1 and cannot be combined with --window-frames > 0
@@ -635,6 +655,23 @@ tela render \
   --prompt "Steady rain on cobblestones, distant traffic hum, soft leather footsteps." \
   -o dubbed.mp4
 
+# 13e. Two-Pass Latent Handoff (--decode=off writes AV latents; --canvas reads them back, zero VAE round-trip)
+# Pass 1 stops before the Video/Audio VAE decode and writes a tela_av_latent_v1 .safetensors
+# (a .safetensors -o implies --decode=off; pass --stop-after-step <k> [--stop-preview pass1_preview.mp4]
+# to stop mid-schedule and carry audio_state into --resume-step <k> on pass 2).
+tela render \
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold \
+  --ref face.png:0.5mp --size 960x544 --frames 209 --audio generate --steps 8 --seed 42 \
+  --prompt @swap_prompt.txt -o pass1.safetensors
+# Pass 2 refines the same latents with a different sampler / step count / LoRA and decodes once.
+tela render \
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on --lora none \
+  --canvas pass1.safetensors --denoise 0.35 --sampler euler --steps 4 --seed 43 \
+  --audio generate -o pass2.mp4
+
 # 14. Alternative Flow-Matching Samplers (res_2s, er_sde, dpmpp_2m, dpmpp_2m_sde, dpmpp_3m_sde, euler_ancestral, res_multistep)
 tela render \
   --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
@@ -719,7 +756,7 @@ tela render --checkpoint ideogram_4.6_int8_convrot.safetensors --lora adapter.sa
 
 ### Localized Inpainting & FaceFix (`--canvas`, `--mask`, `--denoise`, `--diff-diffusion`, `--facefix`)
 
-Pass `--canvas <image|video>` to edit an existing still or video in latent space while locking untouched tokens at clean anchor `0.999`. Pass `--audio <canvas.mp4>` on video edits to preserve the original audio track cleanly.
+Pass `--canvas <image|video|latents.safetensors>` to edit an existing still or video in latent space while locking untouched tokens at clean anchor `0.999`; a `.safetensors` canvas is read directly as AV latents (see recipe `13e` above). Pass `--audio <canvas.mp4>` on video edits to preserve the original audio track cleanly.
 
 - **`--mask` format contract:** Standard black-and-white or grayscale PNG or MP4. `tela` computes RGB luminance (`0.299 R + 0.587 G + 0.114 B`, scaled `0..1`) and ignores the PNG alpha channel:
   - **White (`255` / `1.0`)** regenerates / edits that region.
@@ -728,6 +765,7 @@ Pass `--canvas <image|video>` to edit an existing still or video in latent space
   - **Inline modifiers:** `--mask <path>[:invert|:grow=<px>|:feather=<px>]` flips black and white (`:invert` / `:inv`), dilates the white mask by `<px>` pixels (`:grow=<px>`), and blurs edges by `<px>` pixels (`:feather=<px>`).
 - **`--denoise <0..1>`:** Denoising strength (default `1.0`). Lower values (`0.55–0.75`) keep more underlying structure from the canvas.
 - **`--facefix`:** Computes the union bounding box of active mask pixels across all frames, crops with context padding, upscales and renders only that crop at high detail (`--size` or at least `0.26 MP`, `3–7×` faster DiT than full-frame), and feathers it back seamlessly onto `--canvas`.
+- **Latent canvas (`--canvas <latents>.safetensors`):** A `.safetensors` canvas is read as *latents*, not pixels: the Video VAE encode is skipped entirely and the file's own geometry and frame count define the render. Pass 1 writes that file with `--decode=off -o pass1.safetensors` (metadata `format: tela_av_latent_v1`, tensor `video [24,T,H,W]` F32, plus `audio [32,2,A]` when audio is active, and `audio_state [32,2,A]` when `--stop-after-step` stops mid-schedule so `--resume-step` continues the exact stepped audio trajectory). Pass 2 hands it back with `--canvas pass1.safetensors --denoise <d>` (or `--resume-step <k>`) and may swap `--checkpoint`, `--lora`, `--sampler`, `--steps`, and the prompt with zero VAE round-trip. Constraints: same model family, no `--mask` / `--facefix`, no `--megapixels`, and any explicit `--size` / `--frames` must match the latent exactly.
 
 ### Structure Control (`--controlnet`, `--control`)
 
@@ -1021,6 +1059,7 @@ curl -s http://127.0.0.1:8765/v1/models -H "x-api-key: s3cret"
 | `--frames 1` (or `.png`/`.jpg`/`.webp`) + `--ref <video>`, `--first-frame`/`--last-frame`, or `--pins` | Guide videos and frame pins require a multi-frame video timeline | Use `--frames >= 5` and a `.mp4` output |
 | `--audio forced` + silent input (0 guides or silent guide outside `--remake`) or `>= 2` standalone audio refs | Forced audio copies one clean target soundtrack verbatim; there is no single track to hold | Use `--audio generate` or `--audio none` (or pass one audio track) |
 | `--facefix` + `--remake`, `--first-frame`/`--last-frame`, or `--pins` (or without `--canvas` + `--mask`) | FaceFix crops spatially around `--mask` on `--canvas`; full-frame remake guides and keyframes/pins conflict with cropped re-rendering | Pass `--canvas` and `--mask` without `--remake`, keyframes, or `--pins` (and `--mask` / `--denoise < 1.0` also require `--canvas`) |
+| `.safetensors` `--canvas` (AV latents) + `--mask`, `--facefix`, or `--megapixels` | The latent canvas is already encoded: there is no pixel frame to mask, and its geometry/frame count are authoritative | Use a pixel `--canvas` for masked edits, and omit `--megapixels` / `--size` / `--frames` (or match the latent exactly) |
 | `--remake` + `> 1` guide video, `0` guides, `0` ref images/RefMods, or `--frames 1` | Viggle Remake expects `[1 guide, >= 1 sheet/RefMod]`, video output (`>= 5` frames), and an explicit `--checkpoint` | Pass one guide video and at least one `--ref` image or `--refmod` |
 | `--dwd-adapter` + `--cfg > 1.0` | `pi-H3` DWD decodes distilled `cfg=1.0` final-step hidden states directly to pixels | Use `--cfg 1.0` with `--dwd-adapter`, or omit `--dwd-adapter` for CFG renders |
 | Windowed render + `--dwd-adapter` | `pi-H3` DWD decodes single-pass latent grids directly to pixels without overlap blending | Render single-pass (omit `--window-frames`) or pass the adapter via `--lora` for Video VAE decode |
@@ -1119,6 +1158,8 @@ python3 tools/calibrate_plato_key.py \
 | `--remake <on\|off>` | `off` (`on` in `--preset viggle-remake`) | Enable [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) pipeline (text-only 2 fps Qwen3-VL conditioning, 1:1 cover-cropped guide unless `:Xmp` is specified on `--ref`, `[guide, sheets]` ref order, held clean target audio); requires explicit `--checkpoint` |
 | `--pins <csv>` | empty | Pin each `--ref` image as a keyframe at the given output frame indices (e.g. `0` or `12,184`); one entry per `--ref` image, where `none` (also `off`, `-`, `x`) leaves that image a plain character sheet (e.g. `--pins none,0` pins only the second); combines with `--first-frame`/`--last-frame` when frame indices do not collide |
 | `--keyframe-until <float>` | `0.0` (`0.9` in `--preset viggle-remake`) | Drop pinned keyframes on steps where `sigma < keyframe-until` (`0.0` keeps keyframes for all steps; `0.9` keeps steps 0..3 and releases steps 4..5) |
+| `--stop-after-step <k>` | off | Early-stop a single-pass H3 render at step `k` (`1..steps-1`) and hand back the step-k clean prediction `x0` for video **and** audio plus the stepped `audio_state`; `-o` must stay `<path.safetensors>` (latent dump, `decode=off` is implied unless `--stop-preview` is also set); rejected with `--window-frames > 0`, `--spectral`, `--latent-upscaler`, `--upscaler`, `--remake`, `--dwd-adapter`, `--dub`, and `--frames 1`; pair the dumped state with `--canvas <path.safetensors> --resume-step <k>` on a later call to finish on the original sigma tail with exact audio continuity |
+| `--stop-preview <path.mp4>` | off | Also VAE-decode the step-k `x0` that `--stop-after-step` would otherwise leave as latents, and write a confirmation-pass preview `.mp4` inside the same render (the extra `decode_ms` shows up in the summary while leaving the dumped `.safetensors` untouched); needs `--stop-after-step <k>`, `-o <path.safetensors>`, decode enabled (not `--decode=off`), video output (`--frames >= 5`), and `ffmpeg`; rejected with `--dub`, `--shots`, `--guides`, and `--request` |
 | `--extend <spec>` | — | Repeatable video + audio continuation anchor: `<path>[:<frames>][:at=<idx>][:no-audio][:soft]` (default locks the clip's video + audio at frame `0` on `5+17k` / `39+51k` boundaries; `:at=<idx>` sets frame offset, negative counts from end; `:no-audio` skips clip audio; `:soft` uses soft conditioning for arbitrary frame counts or `--latent-upscaler`; `off`/`none` clears; an omitted `--size`/`--megapixels` inherits the clip's geometry) |
 | `--prompt <text\|@file>` | required | Positive prompt string or `@path/to/prompt.txt` |
 | `--prompt-neg <text\|@file>` | empty | Negative prompt, used when `--cfg > 1.0` |
@@ -1140,7 +1181,7 @@ python3 tools/calibrate_plato_key.py \
 | `--cfg <float>` | `1.0` | Classifier-free guidance scale; `>1.0` enables `--prompt-neg` |
 | `--shift <V/A>` | `12/3` | Dual-clock video/audio flow shift; `12/3` for default and `pi-H3`, `6/3` for LightX2V 8-step FL2VA |
 | `--dwd-adapter <path>` | off | Full LakonLab [`pi-H3 1.5`](https://huggingface.co/Lakonik/pi-H3) `.safetensors`; loads all 544 tensors and bypasses the 2.4B Video VAE |
-| `--latent-upscaler <spec>` | off | H3 latent upscaler `<name\|path\|off>` resolving bare names in `latent_upscale_models/`. Supports `:<S1>+<S2>` split mode with optional `:split=<sigma>`, `:denoise=<d>` refine mode, and target sizing via `:x<scale>` or `:size=<WxH>`. Spatial-residual TaoMate-RefVSR checkpoints auto-activate RefVSR refinement with default `:denoise=0.5`, `:steps=2` (`1` or `2`), locked audio, and automatic `--spark-warmup 0` under `--spark on` |
+| `--latent-upscaler <spec>` | off | H3 latent upscaler `<name\|path\|none>` resolving bare names in `latent_upscale_models/`. Supports `:<S1>+<S2>` split mode with optional `:split=<sigma>`, `:denoise=<d>` refine mode, explicit `:steps=<n>`, stage-2 `:sampler=<name>`, same-size in-place refine via `none:denoise=<d>[:steps=<n>][:sampler=<name>]`, and target sizing via `:x<scale>` or `:size=<WxH>`. Spatial-residual TaoMate-RefVSR checkpoints auto-activate RefVSR refinement with default `:denoise=0.5`, `:steps=2` (`1` or `2`), locked audio, and automatic `--spark-warmup 0` under `--spark on` |
 | `--image-vae <mode\|path>` | `auto` | 2D FP16 `MiniMaxH3ImageVAE` for `--frames 1` stills only; `auto` prefers `ostris_h3_image_vae_fp16` and falls back to `minimax_h3_image_vae_fp16`; `off` forces 3D Video VAE |
 | `--vae <path>` | auto (`flux2-vae.safetensors` for Ideogram 4.6) | Explicit VAE `.safetensors` path or bare filename in `vae/` for model families using `--vae` (e.g. Ideogram 4.6 dev Flux.2 32-ch VAE) |
 | `--snapback [on\|off]` | **`on`** (Ideogram 4.6) | Ideogram 4.6 dev pixel-exact background preservation when editing a `--ref` image (`out.size == ref[0].size`, automatic when `--size` is omitted; applies `change_thr=15`, `blur_sigma=8`, `feather=60`, CIE Lab shade match). Pass `--snapback off` for global restyles or multi-ref compositions. Oversized `--ref` inputs (`>4096×4096` / `>16.7 MP`) automatically downscale and snap to multiples of 32 before encoding (`max_reference_tokens=20480`). |

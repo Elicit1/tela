@@ -737,6 +737,8 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
   if (s.geometry.frames == 1) {
     if (!opts.guide_clips.empty())
       throw engine::ValidationError("--extend requires video generation (--frames >= 5)", "extend");
+    if (opts.stop_after_step > 0)
+      throw engine::ValidationError("stop-after-step: requires video generation (--frames >= 5)", "stop-after-step");
     s.eff_pack.audio_mode = engine::AudioMode::none;
     strip_audio(s);
   }
@@ -794,8 +796,8 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
   const bool need_video_enc = s.geometry.has_any_vae_sheet() || s.geometry.has_any_vae_guide() ||
                               s.geometry.has_keyframes() || (s.canvas.active && s.canvas.encoded.latent.empty()) ||
                               !opts.controlnet.path.empty() || !opts.guide_clips.empty();
-  const bool skip_decode = !opts.is_decode || opts.stop_after_step > 0;
-  const bool use_dwd = !opts.dwd_adapter.empty();
+  const bool skip_decode = opts.skips_decode();
+  const bool use_dwd = opts.uses_dwd();
   const bool need_image_dec = !skip_decode && !use_dwd && s.geometry.video_t == 1 && !opts.image_vae.empty();
   const bool guide_audio_possible = model.weights.has_audio && s.eff_pack.audio_mode != engine::AudioMode::none;
   const bool need_guide_clip_audio =

@@ -3,6 +3,7 @@
 #include "core/parse.h"
 #include "engine/media.h"
 #include "models/common/fit.h"
+#include "models/common/sampler.h"
 
 #include <algorithm>
 #include <array>
@@ -313,10 +314,23 @@ std::vector<float> reduce_mask_to_latent(std::span<const float> pixel_mask, int 
   return out;
 }
 
-std::vector<float> denoise_sigmas(std::span<const float> base_knots, float denoise) {
+std::vector<float> denoise_sigmas(std::span<const float> base_knots, float denoise, float shift_video,
+                                  int steps_override) {
   if (base_knots.size() < 2) throw std::invalid_argument("inpaint: base knots need at least 2 sigmas");
-  if (!(denoise > 0.f && denoise <= 1.f)) throw std::invalid_argument("inpaint: denoise must be in (0, 1]");
-  if (denoise >= 1.f - 1e-6f) return {base_knots.begin(), base_knots.end()};
+  if (!(std::isfinite(denoise) && denoise > 0.f && denoise <= 1.f))
+    throw std::invalid_argument("inpaint: denoise must be in (0, 1]");
+  if (!(std::isfinite(shift_video) && shift_video > 0.f))
+    throw std::invalid_argument("inpaint: shift_video must be finite and positive");
+  if (steps_override < 0) throw std::invalid_argument("inpaint: steps_override must be >= 0");
+  if (steps_override == 0 && denoise >= 1.f - 1e-6f) return {base_knots.begin(), base_knots.end()};
+
+  if (steps_override > 0) {
+    const float max_raw_t = std::clamp(model::shift_sigma(denoise, shift_video, 1.f), 0.f, 1.f);
+    std::vector<float> out = model::shifted_schedule(steps_override, shift_video, max_raw_t, 1.f);
+    out.front() = denoise;
+    if (!(out[1] < out[0])) throw std::invalid_argument("inpaint: denoise schedule is not strictly decreasing");
+    return out;
+  }
 
   constexpr float k_snap_eps = 1e-4f;
   const std::size_t last = base_knots.size() - 1;

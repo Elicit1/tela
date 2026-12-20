@@ -386,6 +386,13 @@ std::string resolved_preset_label(const tela_engine* e) {
   return e ? preset_label(e->options) : std::string{};
 }
 
+AudioStateView last_audio_state(const tela_engine* e) noexcept {
+  if (!e || e->last_result.audio_state.empty() || e->last_result.audio_latent_ndim <= 0 ||
+      e->last_result.audio_latent_ndim > int(e->last_result.audio_latent_shape.size()))
+    return {};
+  return {e->last_result.audio_state, e->last_result.audio_latent_shape, e->last_result.audio_latent_ndim};
+}
+
 namespace detail {
 
 tela_engine* open(const char* const* options, int count, tela_progress_fn fn, void* ctx) {
@@ -680,6 +687,7 @@ void render(tela_engine& e, const tela_inputs& in, tela_outputs& out) {
     hr.latent_h = 0;
     hr.latent_w = 0;
     hr.audio_latent.clear();
+    hr.audio_state.clear();
     hr.audio_latent_shape = {};
     hr.audio_latent_ndim = 0;
     hr.encode_ms += xfer.encode_ms;

@@ -138,6 +138,9 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
       {"latent-upscaler refine + facefix", {lu_refine, canvas, mask, "facefix=on"}, "latent-upscaler"},
       {"latent-upscaler split + controlnet", {lu_split, cn, cn_media}, "controlnet"},
       {"latent-upscaler refine + controlnet", {lu_refine, cn, cn_media}, "controlnet"},
+      {"stop-after-step + dwd-adapter", {"stop-after-step=2", good_dwd}, "dwd-adapter"},
+      {"stop-after-step + remake", {"stop-after-step=2", "remake=on"}, "remake"},
+      {"stop-after-step + dub", {"stop-after-step=2", "dub=" + touch(tmp.dir / "dub_stop.mp4")}, "dub"},
       {"valid controlnet", {cn + ":1.5:0:0.75", cn_media}, ""},
       {"valid full inpaint+dwd", {canvas, mask, "denoise=0.6", ref_mask, refmod, good_dwd}, ""},
       {"valid facefix", {canvas, mask, "facefix=on", "denoise=0.5"}, ""},
@@ -530,6 +533,73 @@ void test_ffmpeg_cli_preflight(const TempDir& tmp) {
       run_cli(bin, {"render", "--shots", "@" + shots_json.string(), "--save-request", req_st, "-o", out_mp4});
   require(c_sr_shots == 1 && o_sr_shots.find("--save-request cannot be combined with --shots") != std::string::npos,
           "--save-request + --shots must fail fast: " + o_sr_shots);
+
+  const std::string prev_mp4 = (tmp.dir / "preview.mp4").string();
+  const auto [c_sp_ext, o_sp_ext] =
+      run_cli(bin, {"render", "--stop-after-step", "2", "--stop-preview", out_png, "--prompt", "hi", "-o", out_st});
+  require(c_sp_ext == 1 && o_sp_ext.find(".mp4") != std::string::npos,
+          "--stop-preview must require .mp4 extension: " + o_sp_ext);
+
+  const auto [c_sp_out, o_sp_out] =
+      run_cli(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--prompt", "hi", "-o", out_mp4});
+  require(c_sp_out == 1 && o_sp_out.find(".safetensors") != std::string::npos &&
+              o_sp_out.find("ffmpeg") == std::string::npos,
+          "--stop-preview requires -o <path.safetensors> before ffmpeg preflight: " + o_sp_out);
+
+  const auto [c_sp_nostop, o_sp_nostop] =
+      run_cli(bin, {"render", "--stop-preview", prev_mp4, "--prompt", "hi", "-o", out_st});
+  require(c_sp_nostop == 1 && o_sp_nostop.find("--stop-after-step") != std::string::npos &&
+              o_sp_nostop.find("ffmpeg") == std::string::npos,
+          "--stop-preview without --stop-after-step must fail fast: " + o_sp_nostop);
+
+  const auto [c_sp_stop0, o_sp_stop0] =
+      run_cli(bin, {"render", "--stop-after-step", "0", "--stop-preview", prev_mp4, "--prompt", "hi", "-o", out_st});
+  require(c_sp_stop0 == 1 && o_sp_stop0.find("--stop-after-step") != std::string::npos,
+          "--stop-preview with --stop-after-step 0 must fail fast: " + o_sp_stop0);
+
+  const auto [c_sp_dec, o_sp_dec] =
+      run_cli(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--decode=off", "--prompt", "hi",
+                    "-o", out_st});
+  require(c_sp_dec == 1 && o_sp_dec.find("--decode=off") != std::string::npos &&
+              o_sp_dec.find("ffmpeg") == std::string::npos,
+          "--stop-preview with --decode=off must fail fast: " + o_sp_dec);
+
+  const std::string dub_mp4 = touch(tmp.dir / "dub_preview.mp4");
+  const auto [c_sp_dub, o_sp_dub] =
+      run_cli(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--dub", dub_mp4, "--prompt", "hi",
+                    "-o", out_st});
+  require(c_sp_dub == 1 && o_sp_dub.find("--dub") != std::string::npos && o_sp_dub.find("ffmpeg") == std::string::npos,
+          "--stop-preview with --dub must fail fast: " + o_sp_dub);
+
+  const auto [c_sp_f1, o_sp_f1] =
+      run_cli(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--frames", "1", "--prompt", "hi",
+                    "-o", out_st});
+  require(c_sp_f1 == 1 && o_sp_f1.find("--frames >= 5") != std::string::npos &&
+              o_sp_f1.find("ffmpeg") == std::string::npos,
+          "--stop-preview with --frames 1 must fail fast: " + o_sp_f1);
+
+  const auto [c_sp_shots, o_sp_shots] =
+      run_cli(bin, {"render", "--shots", "@" + shots_json.string(), "--stop-after-step", "2", "--stop-preview",
+                    prev_mp4, "-o", out_st});
+  require(c_sp_shots == 1 && o_sp_shots.find("--stop-preview cannot be combined with --shots") != std::string::npos,
+          "--stop-preview + --shots must fail fast: " + o_sp_shots);
+
+  const auto [c_sp_req, o_sp_req] =
+      run_cli(bin, {"render", "--request", req_st, "--stop-after-step", "2", "--stop-preview", prev_mp4, "-o", out_st});
+  require(c_sp_req == 1 && o_sp_req.find("--stop-preview cannot be combined with --request") != std::string::npos,
+          "--stop-preview + --request must fail fast: " + o_sp_req);
+
+  const auto [c_sp_ff, o_sp_ff] =
+      run_cli(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--prompt", "hi", "-o", out_st,
+                    "--models", empty_models.string()});
+  require(c_sp_ff == 1 && o_sp_ff.find("ffmpeg") != std::string::npos,
+          "valid --stop-preview must require ffmpeg upfront: " + o_sp_ff);
+
+  const auto [c_sp_dry, o_sp_dry] =
+      run_cli(bin, {"render", "--dry-run", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--prompt", "hi",
+                    "-o", out_st, "--models", empty_models.string()});
+  require(c_sp_dry == 0 && o_sp_dry.find("\"stop_preview\"") != std::string::npos,
+          "--dry-run accepts valid --stop-preview and records it: " + o_sp_dry);
 
   os::set_env("TELA_FFMPEG", (tmp.dir / "missing_override").string().c_str());
   const auto [c_doc, o_doc] = run_cli(bin, {"doctor", "--json", "--models", empty_models.string()});

@@ -64,7 +64,8 @@ std::vector<float> load_mask(const MaskSpec& spec, int dst_frames, int dst_h, in
 bool has_soft_mask(std::span<const float> mask);
 std::vector<float> reduce_mask_to_latent(std::span<const float> pixel_mask, int frames, int h, int w,
                                          const MaskGrid& grid);
-std::vector<float> denoise_sigmas(std::span<const float> base_knots, float denoise);
+std::vector<float> denoise_sigmas(std::span<const float> base_knots, float denoise, float shift_video = 1.f,
+                                  int steps_override = 0);
 CropPlan plan_facefix_crop(std::span<const float> pixel_mask, int frames, int h, int w, double explicit_mp = 0.0,
                            int spatial_multiple = 32);
 std::vector<std::uint8_t> crop_and_resize_rgb(const std::uint8_t* rgb, int frames, const CropPlan& plan);

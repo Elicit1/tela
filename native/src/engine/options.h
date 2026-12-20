@@ -177,6 +177,12 @@ RenderMeta render_meta(const tela_engine* engine);
 ResidencyStatus residency_status(const tela_engine* engine) noexcept;
 std::filesystem::path resolved_checkpoint(const tela_engine* engine);
 std::string resolved_preset_label(const tela_engine* engine);
+struct AudioStateView {
+  std::span<const float> data;
+  std::array<int, 4> shape{};
+  int ndim = 0;
+};
+AudioStateView last_audio_state(const tela_engine* engine) noexcept;
 enum class RefModKind : std::uint8_t { image, video, audio };
 
 struct RefModSource {
