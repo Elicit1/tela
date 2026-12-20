@@ -285,13 +285,41 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
   const auto* dense_order = is_dense ? static_cast<const std::int32_t*>(b.plan_state) : nullptr;
   const auto* dense_inv = is_dense ? (dense_order + std::size_t(heads) * total_rows) : nullptr;
 
+  const bool can_hoist_qnorm = G > 1 && qkv_lin.format != linear::Format::nvfp4 &&
+                               (qkv_lin.format != linear::Format::int4 || (b.qkv_chunk % 8) == 0);
+  const bool hoist_shared_mid = can_hoist_qnorm && qkv_lin.format == linear::Format::int8 &&
+                                lora::can_share_down(qkv_lin.branch, qkv_lin.in_features(), qkv_lin.out_features());
+  nn::CodedTensor hoisted_xq{};
+  const __nv_bfloat16* hoisted_mid = nullptr;
+  if (can_hoist_qnorm) {
+    perf::Range nvtx_lin("linear");
+    if (hoist_shared_mid) {
+      auto xq_ws = ac.alloc_ws(
+          nn::detail::coded_bytes_for(qkv_lin.format, qkv_lin.path, linear::Input::plain, n, hidden, qkv_lin.w));
+      auto mid_ws = ac.alloc_ws(lora::down_packed_bytes(qkv_lin.branch, n));
+      {
+        auto ns = ac.scope();
+        hoisted_xq = qkv_lin.quantize_norm_into(ac, norm1, h, 0, n, xq_ws, qkv_hooks.tap_slot);
+        if (n > 0)
+          lora::branch_down_packed(qkv_lin.branch, hoisted_xq.plain.data, n, hidden,
+                                   static_cast<__nv_bfloat16*>(mid_ws.data), stream);
+        hoisted_xq.plain = {};
+      }
+      hoisted_mid = static_cast<const __nv_bfloat16*>(mid_ws.data);
+    } else {
+      hoisted_xq = qkv_lin.quantize_norm(ac, norm1, h, 0, n, qkv_hooks.tap_slot);
+    }
+  }
+
   const bool store_reblock = !is_dense && rb_cache && !want_reuse && attention.reblock_reuse &&
                              at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps;
   for (int g = 0; g < G; ++g) {
     const int h0 = g * g_heads, d0 = h0 * head_dim;
-    nn::Ctx g_ac = nn::Ctx::over(b.attn_scratch, b.attn_scratch_bytes, stream, g == 0 ? ac.tap : nn::Tap{},
-                                 g == 0 && ac.record_perf);
-    auto attn_ws = g_ac.alloc_ws(b.attn_ws_bytes);
+    auto g_scope = ac.scope();
+    const bool prev_perf = ac.record_perf;
+    const nn::Tap prev_tap = ac.tap;
+    if (g > 0) { ac.record_perf = false; ac.tap = {}; }
+    auto attn_ws = ac.alloc_ws(b.attn_ws_bytes);
     float* g_k_mean = lagged_k_mean + std::size_t(h0) * attn::head_dim;
     float* g_v_peak = lagged_v_peak + std::size_t(h0) * attn::head_dim;
     float* g_v_next = b.qkv_v_peak_next + std::size_t(h0) * attn::head_dim;
@@ -303,16 +331,19 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
     auto feed_chunks = [&](auto&& consume_chunk, auto&& consume_tail) {
       perf::Range nvtx_lin("linear");
       for (int r0 = 0; r0 < n; r0 += b.qkv_chunk) {
-        auto cs = g_ac.scope();
+        auto cs = ac.scope();
         const int len = std::min(b.qkv_chunk, n - r0);
         attn::chunked::QkvChunkView view{};
         if (G == 1) {
-          auto qkv = g_ac.alloc<__nv_bfloat16>(len, 3 * k_inner);
-          qkv_lin.forward_slice(g_ac, norm1, h, r0, len, qkv, qkv_hooks);
+          auto qkv = ac.alloc<__nv_bfloat16>(len, 3 * k_inner);
+          qkv_lin.forward_slice(ac, norm1, h, r0, len, qkv, qkv_hooks);
           view = attn::chunked::QkvChunkView::interleaved(qkv.data, heads);
+        } else if (can_hoist_qnorm) {
+          const auto parts = qkv_sub.forward(ac, hoisted_xq.slice(r0, len), hoisted_mid, r0);
+          view = attn::chunked::QkvChunkView::planar(parts[0].data, parts[1].data, parts[2].data, g_heads);
         } else {
-          const nn::CodedTensor xq = qkv_lin.quantize_norm(g_ac, norm1, h, r0, len, qkv_hooks.tap_slot);
-          const auto parts = qkv_sub.forward(g_ac, xq);
+          const nn::CodedTensor xq = qkv_lin.quantize_norm(ac, norm1, h, r0, len, qkv_hooks.tap_slot);
+          const auto parts = qkv_sub.forward(ac, xq);
           view = attn::chunked::QkvChunkView::planar(parts[0].data, parts[1].data, parts[2].data, g_heads);
         }
         if (reuse_store)
@@ -359,6 +390,8 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
       }
       attn::chunked::spark_finish_and_run(sctx, g_out, stream, heads);
     }
+    ac.record_perf = prev_perf;
+    ac.tap = prev_tap;
   }
 
   if (reuse_store) model.plan.cache->commit_store(at.block, stream);
@@ -696,14 +729,38 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
       const nn::Linear qkv_lin =
           make_linear(sized_weight(blk.qkv, 3 * k_inner, hidden), blk_fmt, blk_path, blk.branch[0]);
       if (out.qkv_chunk > 0) {
-        ac.alloc_ws(out.attn_ws);
         const int len = std::min(out.qkv_chunk, rows);
         if (out.head_groups == 1) {
+          ac.alloc_ws(out.attn_ws);
           qkv_lin.forward_slice(ac, ada, h_full, 0, len, ac.alloc<__nv_bfloat16>(len, 3 * k_inner));
         } else {
           const int g_dim = g_heads * head_dim;
-          const nn::CodedTensor xq = qkv_lin.quantize_norm(ac, ada, h_full, 0, len);
-          QkvGroup::measure(ac, qkv_lin, xq, g_dim);
+          const bool can_hoist = qkv_lin.format != linear::Format::nvfp4 &&
+                                 (qkv_lin.format != linear::Format::int4 || (out.qkv_chunk % 8) == 0);
+          const bool hoist_mid = can_hoist && qkv_lin.format == linear::Format::int8 &&
+                                 lora::can_share_down(qkv_lin.branch, qkv_lin.in_features(), qkv_lin.out_features());
+          if (can_hoist) {
+            nn::CodedTensor xq_full{};
+            if (hoist_mid) {
+              auto xq_ws = ac.alloc_ws(
+                  nn::detail::coded_bytes_for(qkv_lin.format, qkv_lin.path, linear::Input::plain, rows, hidden, qkv_lin.w));
+              ac.alloc_ws(lora::down_packed_bytes(qkv_lin.branch, rows));
+              {
+                auto ns = ac.scope();
+                xq_full = qkv_lin.quantize_norm_into(ac, ada, h_full, 0, rows, xq_ws);
+                xq_full.plain = {};
+              }
+            } else {
+              xq_full = qkv_lin.quantize_norm(ac, ada, h_full, 0, rows);
+            }
+            auto gs = ac.scope();
+            ac.alloc_ws(out.attn_ws);
+            QkvGroup::measure(ac, qkv_lin, xq_full.slice(0, len), g_dim, hoist_mid);
+          } else {
+            ac.alloc_ws(out.attn_ws);
+            const nn::CodedTensor xq = qkv_lin.quantize_norm(ac, ada, h_full, 0, len);
+            QkvGroup::measure(ac, qkv_lin, xq, g_dim);
+          }
         }
       } else {
         qkv_lin.forward(ac, ada, h_full, ac.alloc<__nv_bfloat16>(rows, 3 * k_inner));
@@ -711,8 +768,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
       }
     });
     scoped(oc, [&] {
-      nn::Linear out_lin = make_linear(sized_weight(blk.out, hidden, k_inner), blk_fmt, blk_path, blk.branch[1]);
-      out_lin.chunk_rows = out.qkv_chunk;
+      const nn::Linear out_lin = make_linear(sized_weight(blk.out, hidden, k_inner), blk_fmt, blk_path, blk.branch[1]);
       if (fuse_gate) out_lin.add_to(oc, attn_full, gate);
       else out_lin.forward(oc, attn_full, h_full);
     });
@@ -1073,8 +1129,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       model.branch_rebase_buf.clear();
       bind_slot(1, block.out, block_in.out, g1.ptr, 0);
     }
-    nn::Linear out_lin = make_linear(block.out, blk_fmt, blk_path, block.branch[1]);
-    out_lin.chunk_rows = b.qkv_chunk;
+    const nn::Linear out_lin = make_linear(block.out, blk_fmt, blk_path, block.branch[1]);
     const nn::LinearHooks out_hooks{.tap_slot = 1, .post = ref_active ? &post_ref_out : nullptr,
                                     .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
     perf::Range nvtx_lin("linear");

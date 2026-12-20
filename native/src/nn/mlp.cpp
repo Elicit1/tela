@@ -65,14 +65,13 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
       mlp.act == Activation::swiglu && linear::is_quantized(fc1.format) && fc1.format == fc2.format &&
       fc1.path == fc2.path && (fc2.in_features() % 128 == 0) &&
       (fc1.format == linear::Format::int8 || fc1.w.bias == nullptr);
-  constexpr int k_max_fused_branches = 4;
   auto branch_fusable = [&](std::span<const lora::Factors> br) noexcept {
     if (!lora::can_branch_down(br, fc1.out_features())) return false;
     int n_active = 0;
     for (const lora::Factors& f : br) {
       if (f.scale == 0.f) continue;
       if (f.kind != lora::AdapterKind::lora || f.lora.rank <= 0) continue;
-      if (f.lora.rank % 8 != 0 || ++n_active > k_max_fused_branches) return false;
+      if (f.lora.rank % 8 != 0 || ++n_active > linear::k_max_swiglu_branches) return false;
     }
     return true;
   };
@@ -82,8 +81,9 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                       (fc2.w.cols % 256 == 0) && (fc1.w.cols % 256 == 0);
   const linear::SwiGLUQuantGate sq_gate = linear::swiglu_quant_gate(fc1.format, fc1.path, fc2.w.group_size);
   const bool sq_hw = sq_gate == linear::SwiGLUQuantGate::ready;
-  const bool sq_int8 = swiglu_shape_ok && sq_hw && fc1.format == linear::Format::int8 && !fc1.has_branch() &&
-                       (fc2.in_features() % 256 == 0) && (fc1.in_features() % 16 == 0);
+  const bool sq_int8 = swiglu_shape_ok && sq_hw && fc1.format == linear::Format::int8 &&
+                       branch_fusable(fc1.branch) && (fc2.in_features() % 256 == 0) &&
+                       (fc1.in_features() % 16 == 0);
   const bool sq_format_ok = swiglu_shape_ok && fc1.format == linear::Format::int4 &&
                             fc1.w.group_size == fc2.w.group_size && fc2.w.lora_down != nullptr &&
                             fc1.w.bias == nullptr;
@@ -181,15 +181,15 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
     Tensor<const __nv_bfloat16> fc2_plain{};
     if (use_fused_sq) {
       if (c.record_perf) perf::state().record_fusion("swiglu_quant", true);
-      linear::SwiGLUBranch sq_branches[k_max_fused_branches]{};
+      linear::SwiGLUBranch sq_branches[linear::k_max_swiglu_branches]{};
       const int n_br = fc1.has_branch()
                            ? lora::branch_down(fc1.branch, fc1_in.plain.data, n, in_cols, fc1_br_ws.data, sq_branches,
-                                               k_max_fused_branches, c.stream)
+                                               linear::k_max_swiglu_branches, c.stream)
                            : 0;
       __nv_bfloat16* sq_act_out = sq_emit_act ? act_buf.data : nullptr;
       if (sq_int8) {
         fc2_in = linear::int8::multiply_swiglu_quantize(fc1_in.coded, fc1.w, fc2_ws.data, sq_f32_ws.data, c.stream,
-                                                        sq_act_out);
+                                                        sq_branches, n_br, sq_act_out);
       } else {
         fc2_in = (fc1.path == linear::Path::w4a8)
                      ? linear::w4a8::multiply_swiglu_quantize(fc1_in.coded, fc1.w, fc2.w, fc2_ws.data, sq_f32_ws.data,
@@ -210,9 +210,9 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
         perf::state().record_fusion("swiglu_quant", false, sq_reason);
       }
       if (fc1.format == linear::Format::nvfp4 && fc1.has_branch()) {
-        linear::SwiGLUBranch br[k_max_fused_branches]{};
+        linear::SwiGLUBranch br[linear::k_max_swiglu_branches]{};
         const int n_br = lora::branch_down(fc1.branch, fc1_in.plain.data, n, in_cols, fc1_br_ws.data, br,
-                                           k_max_fused_branches, c.stream);
+                                           linear::k_max_swiglu_branches, c.stream);
         linear::nvfp4::multiply_swiglu(fc1_in.coded, fc1.w, act_buf.data, c.stream, fc1.path, br, n_br);
       } else {
         linear::multiply_swiglu(fc1.format, fc1.path, fc1_in.coded, fc1.w, act_buf.data, c.stream);

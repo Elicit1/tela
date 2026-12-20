@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <functional>
@@ -710,16 +711,19 @@ std::vector<H3Mode> build_h3_modes(const Model& model, int rows, const plan::Set
   };
 
   std::vector<H3Mode> modes;
-  modes.reserve(6);
+  modes.reserve(8);
   auto add = [&](int qkv, int g, bool sb, bool sr, RingMode rm) {
     modes.push_back({qkv, g, sb, sr, rm});
   };
   add(l2_default, 1, false, false, RingMode::block);
+  const int q4k = fused_quant ? (auto_qkv ? std::min(rows, 4096) : l2_default) : 0;
   const int q2k = fused_quant ? (auto_qkv ? std::min(rows, 2048) : l2_default) : 0;
   const int q1k = fused_quant ? (auto_qkv ? std::min(rows, 1024) : l2_default) : 0;
   const int q_base = q2k > 0 ? q2k : l2_default;
-  if (fused_quant && auto_qkv && q2k > 0 && q2k != l2_default) add(q2k, 1, false, false, RingMode::block);
+  if (fused_quant && auto_qkv && q4k > 0 && q4k != l2_default) add(q4k, 1, false, false, RingMode::block);
+  if (fused_quant && auto_qkv && q2k > 0 && q2k != l2_default && q2k != q4k) add(q2k, 1, false, false, RingMode::block);
   if (has_block_branch) add(q_base, 1, true, false, RingMode::block);
+  if (fused_quant && auto_qkv && q4k > 0 && q4k != q_base) add(q4k, 1, has_block_branch, false, RingMode::linear_2slot);
   add(q_base, 1, has_block_branch, false, RingMode::linear_2slot);
   if (fused_quant) {
     if (q2k > 0 && can_head_group(2)) add(q2k, 2, has_block_branch, true, RingMode::linear_2slot);
@@ -926,11 +930,34 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   }
 }
 
-double mode_extra_ms(const H3Mode& mode, const plan::Settings& attention, double block_compute_ms) noexcept {
+double mode_extra_ms(const H3Mode& mode, const plan::Settings& attention, int rows, int sms, bool has_branch,
+                     double block_compute_ms) noexcept {
   const double step_ms = double(block_count) * block_compute_ms;
-  double extra = mode.head_groups == 4 ? 0.04 * step_ms
-                 : mode.head_groups == 2 ? 0.015 * step_ms
-                 : mode.qkv_chunk > 0 ? 0.005 * step_ms : 0.0;
+  double extra = 0.0;
+  if (mode.qkv_chunk > 0) {
+    const int n_rows = std::max(rows, 1);
+    const int n_sms = std::max(sms, 1);
+    const int g = std::max(1, mode.head_groups);
+    const int chunk_m = std::min(n_rows, mode.qkv_chunk);
+    const int chunks = div_up(n_rows, mode.qkv_chunk);
+
+    const int m_tiles = div_up(chunk_m, 128);
+    const int n_tiles = div_up(g == 1 ? (3 * heads * head_dim) : ((heads / g) * head_dim), 256);
+    const double ctas = double(m_tiles) * double(n_tiles);
+    const double ideal_waves = ctas / double(n_sms);
+    const double wave_overhead = (std::ceil(ideal_waves) / ideal_waves) - 1.0;
+
+    constexpr double k_qkv_compute_share = 0.25;
+    constexpr double k_launch_overhead_ms = 0.005;
+    const int launches_per_chunk = (g == 1) ? (has_branch ? 4 : 2) : (g * (has_branch ? 7 : 4));
+    const int base_launches = has_branch ? 3 : 2;
+    const int extra_launches = std::max(0, chunks * launches_per_chunk - base_launches);
+    const double planar_traffic_overhead = (g > 1) ? (0.03 * double(g - 1) * step_ms) : 0.0;
+
+    extra += wave_overhead * k_qkv_compute_share * step_ms +
+             double(block_count) * double(extra_launches) * k_launch_overhead_ms +
+             planar_traffic_overhead + 0.002 * step_ms;
+  }
   if (mode.stream_branch) extra += 0.002 * step_ms;
   if (mode.skip_reuse &&
       (attention.reuse_blocks > 0 || attention.step_cache == plan::StepCache::reuse ||
@@ -995,7 +1022,7 @@ DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Requ
         .extra_block_bytes = (out.has_blocks && mode.stream_branch && out.has_block_branch)
                                  ? std::span<const std::size_t>(branch_vmm)
                                  : std::span<const std::size_t>{},
-        .extra_ms = mode_extra_ms(mode, attention, blk_ms),
+        .extra_ms = mode_extra_ms(mode, attention, shape.rows, model.profile.facts.sms, out.has_block_branch, blk_ms),
         .non_overlap_ms = mode.ring_mode == RingMode::linear_2slot
                               ? std::clamp(double(mm.max_qkv_bytes) / (k_pcie_gbps * 1e6), 0.5, 4.0) : 0.0,
         .allow_graph = !mode.stream_branch,

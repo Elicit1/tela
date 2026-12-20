@@ -98,6 +98,7 @@ struct SwiGLUBranch {
   const __nv_bfloat16* up = nullptr;
   int rank = 0;
 };
+inline constexpr int k_max_swiglu_branches = 4;
 
 std::size_t weight_bytes(Format format, int rows, int cols);
 Weight slice_rows(const Weight& w, Format format, int row_begin, int count);
@@ -145,7 +146,8 @@ struct QkvRopeD256 {
 std::size_t coded_bytes(Input input, int rows, int cols);
 CodedBuf coded_at(void* memory, int rows, int cols);
 Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* memory, cudaStream_t stream);
-Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols, void* memory, cudaStream_t stream);
+Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols, void* memory, cudaStream_t stream,
+                    __nv_bfloat16* norm_out = nullptr);
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 void multiply_qkv_rope_d256_f16(const Coded& x, const Weight& w, const QkvRopeD256& rope, __half* y_f16,
                                 cudaStream_t stream);
@@ -153,7 +155,8 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 std::size_t swiglu_quant_scratch_bytes(int rows, int h);
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_mem, void* scratch_f32,
-                               cudaStream_t stream, __nv_bfloat16* act_out = nullptr);
+                               cudaStream_t stream, const SwiGLUBranch* branches = nullptr, int branch_count = 0,
+                               __nv_bfloat16* act_out = nullptr);
 void quantize_weight(const float* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream);
 void quantize_weight_f16(const __half* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream);
 void quantize_weight_bf16(const __nv_bfloat16* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream);

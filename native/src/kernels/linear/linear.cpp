@@ -109,7 +109,7 @@ Coded quantize_norm(Format format, Path path, const Norm& norm, __nv_bfloat16* x
   switch (kind_of(format, path)) {
     case Kind::bf16:
       throw std::invalid_argument("bf16 rows have no fused norm: their plain input is a view of x, so norm::modulate writes it");
-    case Kind::int8: return int8::quantize_norm(norm, x, begin, rows, cols, memory, stream);
+    case Kind::int8: return int8::quantize_norm(norm, x, begin, rows, cols, memory, stream, smooth_out);
     case Kind::int4:
       if (!w || !smooth_out) throw std::invalid_argument("int4 quantize_norm requires Weight and smooth_out scratch buffer");
       return int4::quantize_norm(norm, x, begin, rows, cols, *w, memory, smooth_out, stream);

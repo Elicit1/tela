@@ -160,10 +160,14 @@ void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t s
   const DeviceBuf<__nv_bfloat16> d_w1(test_gpu::rand_bf16(rng, sz(k_out / 32, 4), 0.08));
   const DeviceBuf<__nv_bfloat16> d_w2(test_gpu::rand_bf16(rng, sz(32, k_in / 4), 0.08));
   const auto small = lora::Factors::make_lora(d_lora_a.ptr, d_lora_b.ptr, 8, k_out, 0.5f, 0.5f, 1.f);
+  const auto mid2 = lora::Factors::make_lora(d_lora_a.ptr, d_lora_b.ptr, 16, k_out, 0.25f, 0.25f, 1.f);
+  const auto mid3 = lora::Factors::make_lora(d_lora_a.ptr, d_lora_b.ptr, 24, k_out, -0.2f, -0.2f, 1.f);
   const auto wide = lora::Factors::make_lora(d_lora_a.ptr, d_lora_b.ptr, rank, k_out, -0.371f, 1.f, -0.371f);
   const auto partial = lora::Factors::make_lora(d_lora_a.ptr, d_lora_b.ptr, rank, k_inner, 0.7f, 1.f, 0.7f, k_inner);
   const auto kron = lora::Factors::make_kron(d_w1.ptr, d_w2.ptr, k_out / 32, 4, 32, k_in / 4, false, 0.25f, 0.25f, 1.f);
   const std::array stacked{small, wide};
+  const std::array stacked4{small, mid2, mid3, wide};
+  const std::array stacked5{small, mid2, mid3, wide, small};
 
   struct Combo {
     const char* name;
@@ -194,7 +198,9 @@ void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t s
     };
     const BranchCase branch_cases[] = {
         {"lora", {&small, 1}, true}, {"lokr", {&kron, 1}, false},
-        {"lora128", {&wide, 1}, true}, {"stacked", stacked, false}, {"partial", {&partial, 1}, false},
+        {"lora128", {&wide, 1}, true}, {"stacked", stacked, true},
+        {"stacked4", stacked4, true}, {"stacked5", stacked5, false},
+        {"partial", {&partial, 1}, false},
     };
     const auto cases = std::span(branch_cases).first(cb.fmt == linear::Format::int8 ? std::size(branch_cases) : 2);
     for (const auto& [bname, bspan, share_int8] : cases) {
@@ -215,30 +221,62 @@ void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t s
         std::vector<__nv_bfloat16> h_got(sz(k_rows, k_out));
         std::vector<__nv_bfloat16> h_part(sz(k_rows, g_dim));
         std::array<std::vector<lora::Factors>, 3> br_s;
-        for (int g = 0; g < g_cnt; ++g) {
-          const int h0 = g * (k_heads / g_cnt);
-          model::QkvGroup group{};
-          group.slice(full, h0 * attn::head_dim, g_dim, br_s);
-          const bool shared = cb.fmt == linear::Format::int8 && share_int8;
-          require(group.shared.empty() != shared, "wrong shared down dispatch");
-          auto project = [&](nn::Ctx& c) {
-            return group.forward(c, full.quantize_norm(c, norm1, h_t, 0, k_rows));
-          };
-          auto measure = nn::Ctx::measure();
-          project(measure);
-          require(measure.total_bytes() <= scratch.capacity(), "grouped QKV scratch too large");
-          auto c = nn::Ctx::over(scratch.at(0), measure.total_bytes(), stream);
-          const auto parts = project(c);
-          CUDA_CHECK(cudaStreamSynchronize(stream));
-          for (int p = 0; p < 3; ++p) {
-            const int row0 = p * k_inner + h0 * attn::head_dim;
-            CUDA_CHECK(cudaMemcpy(h_part.data(), parts[p].data, h_part.size() * sizeof(__nv_bfloat16),
-                                  cudaMemcpyDeviceToHost));
-            for (int r = 0; r < k_rows; ++r) {
-              std::copy_n(h_part.data() + sz(r, g_dim), g_dim, h_got.data() + sz(r, k_out) + row0);
+        const bool can_hoist = cb.fmt != linear::Format::nvfp4;
+        const bool hoist_mid = can_hoist && cb.fmt == linear::Format::int8 && share_int8;
+        auto run_groups = [&](nn::Ctx& c, bool copy_out) {
+          nn::CodedTensor xq_full{};
+          const __nv_bfloat16* mid_ptr = nullptr;
+          if (can_hoist) {
+            if (hoist_mid) {
+              auto xq_ws = c.alloc_ws(
+                  nn::detail::coded_bytes_for(full.format, full.path, linear::Input::plain, k_rows, k_in, full.w));
+              auto mid_ws = c.alloc_ws(lora::down_packed_bytes(full.branch, k_rows));
+              {
+                auto ns = c.scope();
+                xq_full = full.quantize_norm_into(c, norm1, h_t, 0, k_rows, xq_ws);
+                if (!c.is_measuring())
+                  lora::branch_down_packed(full.branch, xq_full.plain.data, k_rows, k_in,
+                                           static_cast<__nv_bfloat16*>(mid_ws.data), stream);
+                xq_full.plain = {};
+              }
+              static const __nv_bfloat16 k_measure_mid{};
+              mid_ptr = c.is_measuring() ? &k_measure_mid
+                                         : static_cast<const __nv_bfloat16*>(mid_ws.data);
+            } else {
+              xq_full = full.quantize_norm(c, norm1, h_t, 0, k_rows);
             }
           }
-        }
+          const int k_chunk = (cb.fmt == linear::Format::bf16 || bspan[0].kind == lora::AdapterKind::kron) ? k_rows : 32;
+          for (int g = 0; g < g_cnt; ++g) {
+            const int h0 = g * (k_heads / g_cnt);
+            model::QkvGroup group{};
+            group.slice(full, h0 * attn::head_dim, g_dim, br_s);
+            const bool shared = cb.fmt == linear::Format::int8 && share_int8;
+            require(group.shared.empty() != shared, "wrong shared down dispatch");
+            for (int r0 = 0; r0 < k_rows; r0 += k_chunk) {
+              auto cs = c.scope();
+              const int len = std::min(k_chunk, k_rows - r0);
+              const auto parts = can_hoist ? group.forward(c, xq_full.slice(r0, len), mid_ptr, r0)
+                                           : group.forward(c, full.quantize_norm(c, norm1, h_t, r0, len));
+              if (copy_out) {
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                for (int p = 0; p < 3; ++p) {
+                  const int row0 = p * k_inner + h0 * attn::head_dim;
+                  CUDA_CHECK(cudaMemcpy(h_part.data(), parts[p].data, sz(len, g_dim) * sizeof(__nv_bfloat16),
+                                        cudaMemcpyDeviceToHost));
+                  for (int r = 0; r < len; ++r) {
+                    std::copy_n(h_part.data() + sz(r, g_dim), g_dim, h_got.data() + sz(r0 + r, k_out) + row0);
+                  }
+                }
+              }
+            }
+          }
+        };
+        auto measure = nn::Ctx::measure();
+        run_groups(measure, false);
+        require(measure.total_bytes() <= scratch.capacity(), "grouped QKV scratch too large");
+        auto c = nn::Ctx::over(scratch.at(0), measure.total_bytes(), stream);
+        run_groups(c, true);
         const double err = test_gpu::rel_l2(h_got, h_ref);
         std::printf("  [PASS] linear_slice %s+%s G=%d -> rel_l2=%.9f\n", cb.name, bname, g_cnt, err);
         require(std::memcmp(h_got.data(), h_ref.data(), h_ref.size() * sizeof(__nv_bfloat16)) == 0,

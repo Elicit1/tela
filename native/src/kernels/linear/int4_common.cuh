@@ -55,8 +55,6 @@ struct Bump {
   }
 };
 
-inline constexpr int kMaxSwiGLUBranches = 4;
-
 template <class QElem>
 struct SwiGLUQuantArgs {
   const QElem* q_x;
@@ -71,7 +69,7 @@ struct SwiGLUQuantArgs {
   __half* fc2_s_x;
   float* fc2_lora_t_f32;
   __nv_bfloat16* act_out;
-  SwiGLUBranch branches[kMaxSwiGLUBranches];
+  SwiGLUBranch branches[k_max_swiglu_branches];
   int branch_count;
   int M, N_half, K, s_x_stride, fc2_s_stride, fc1_rank;
   bool n_serpentine;
@@ -100,7 +98,7 @@ inline SwiGLUQuantPlan<QElem> plan_swiglu_quant(const Coded& x, const Weight& fc
   TELA_CHECK(fc1.rows == 2 * fc2.cols && fc2.cols % grp == 0 && fc1.cols % grp == 0 && fc2.lora_down != nullptr &&
                fc1.bias == nullptr,
            std::string(tag) + ": invalid dimensions, lora_down, or bias");
-  TELA_CHECK(branch_count >= 0 && branch_count <= kMaxSwiGLUBranches,
+  TELA_CHECK(branch_count >= 0 && branch_count <= k_max_swiglu_branches,
            std::string(tag) + ": branch_count out of range");
   TELA_CHECK(!ok_128 || (branch_count == 0 && act_out == nullptr),
            std::string(tag) + ": branch/act_out requires g=256");
@@ -1276,7 +1274,7 @@ __device__ __forceinline__ void add_svd_and_branches_smem(std::uint8_t* smem_raw
 // Inline with register-selected branch pointers; __noinline__ would spill 512 B acc[4][8][4] to local stack.
 template <bool IsDualSwiGLU, bool DoubleBuf = true, bool ConsumerSync256 = false>
 __device__ __forceinline__ void add_branches_bf16(std::uint8_t* smem_raw,
-                                                  const SwiGLUBranch (&branches)[kMaxSwiGLUBranches],
+                                                  const SwiGLUBranch (&branches)[k_max_swiglu_branches],
                                                   int branch_count, int M, int N, int bm, int bn,
                                                   float (&acc)[4][8][4]) {
 #pragma unroll 1

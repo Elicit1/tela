@@ -491,7 +491,7 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat
           if (!c.is_measuring()) {
             const linear::Coded mlp_in = linear::int8::coded_at(mlp_in_ws.data, l_total, d).view();
             const linear::Coded fc2_in =
-                linear::int8::multiply_swiglu_quantize(mlp_in, w13_lin.w, fc2_ws.data, sq_ws.data, c.stream, nullptr);
+                linear::int8::multiply_swiglu_quantize(mlp_in, w13_lin.w, fc2_ws.data, sq_ws.data, c.stream);
             linear::int8::multiply(fc2_in, w2_lin.w, mlp_out.data, c.stream);
           }
         }
