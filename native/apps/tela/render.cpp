@@ -310,6 +310,11 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       if (!t.empty() && t.front() != '#') cli.batch_guides.emplace_back(t);
     }
   }
+  const std::string save_req = find_option_value(cli.spec.options, "save-request");
+  const bool has_save_request = !is_off_token(save_req);
+  if (has_save_request && !cli.request.empty()) usage("--save-request cannot be combined with --request");
+  if (has_save_request && !cli.shots.empty()) usage("--save-request cannot be combined with --shots");
+  if (has_save_request && !cli.batch_guides.empty()) usage("--save-request cannot be combined with --guides");
   if (!cli.batch_guides.empty() && !cli.refs.guides.empty()) usage("--guides cannot be combined with video --ref");
   if (cli.spec.width > 0 && cli.spec.height == 0) usage("--width requires --height");
   if (cli.spec.height > 0 && cli.spec.width == 0) usage("--height requires --width");
@@ -830,6 +835,8 @@ void run_shots(const RenderCli& cli) {
     throw std::runtime_error("--shots cannot be combined with --" + lkey);
   if (is_decode_disabled(cli.spec.options))
     throw std::runtime_error("--shots cannot be combined with --decode=off");
+  if (!is_off_token(find_option_value(cli.spec.options, "save-request")))
+    throw std::runtime_error("--shots cannot be combined with --save-request");
   if (!dub_source_video(cli.spec.options).empty())
     throw std::runtime_error("--shots cannot be combined with --dub");
   engine::require_media_tool("ffmpeg", "--shots");
@@ -849,6 +856,8 @@ void run_shots(const RenderCli& cli) {
       throw std::runtime_error(tag + "cannot use --" + lkey + " in --shots");
     if (is_decode_disabled(sh.spec.options))
       throw std::runtime_error(tag + "cannot use --decode=off in --shots");
+    if (!is_off_token(find_option_value(sh.spec.options, "save-request")))
+      throw std::runtime_error(tag + "cannot use --save-request in --shots");
     const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
     check_refs_exist(eff_refs, tag);
     const ShotFrames sf = resolve_shot_frames(sh, cli_ff, cli_lf, ff_key, lf_key, i, shots.size());

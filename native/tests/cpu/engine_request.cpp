@@ -1,5 +1,8 @@
 #include "check.h"
 #include "core/safetensors.h"
+#include "engine/options.h"
+#include "models/h3/options.h"
+#include "models/h3/pipeline.h"
 #include "models/h3/request.h"
 #include "models/h3/stages.h"
 
@@ -83,6 +86,26 @@ int main() {
     check::ScratchDir scratch("engine_request");
     const fs::path written_file = scratch.dir / "request.safetensors";
     {
+      const engine::OptionDef* def = engine::find_option("save-request", &models::h3::family());
+      check::require(def != nullptr && def->kind == engine::OptionKind::host_path &&
+                         def->http == engine::HttpPolicy::deny,
+                     "save-request must be registered as host_path with HttpPolicy::deny");
+      const std::string_view p_ok[] = {"save-request=/tmp/golden_req.safetensors"};
+      const model::Options parsed = model::parse(engine::parse(p_ok));
+      check::require(parsed.save_request == fs::path("/tmp/golden_req.safetensors"),
+                     "save-request forwards through engine::parse -> model::parse");
+      const std::string_view p_clear[] = {"save-request=/tmp/a.safetensors", "save-request=off"};
+      check::require(model::parse(engine::parse(p_clear)).save_request.empty(),
+                     "save-request=off clears save_request");
+      const std::string_view p_none[] = {"save-request=/tmp/a.safetensors", "save-request=none"};
+      check::require(model::parse(engine::parse(p_none)).save_request.empty(),
+                     "save-request=none clears save_request");
+      const std::string_view p_bad_ext[] = {"save-request=/tmp/not_st.bin"};
+      check::require(check::error_of([&] { (void)model::parse(engine::parse(p_bad_ext)); }).find(".safetensors") !=
+                         std::string::npos,
+                     "save-request rejects non-.safetensors paths");
+    }
+    {
       constexpr int k_text = 12, k_w = 128, k_h = 128, k_lh = 8, k_lw = 8, k_f = 5;
       engine::PackSettings fl_s;
       fl_s.knots = {1.f, 0.5f, 0.f};
@@ -92,6 +115,8 @@ int main() {
       engine::Encoded enc;
       enc.prompt.tags.assign(k_text, 1);
       enc.prompt.states.resize(std::size_t(k_text) * model::text_dim);
+      for (std::size_t i = 0; i < enc.prompt.states.size(); ++i)
+        enc.prompt.states[i] = __float2bfloat16_rn(float(int(i % 251) - 125) * 0.015625f);
       std::vector<float> z0(std::size_t(24) * k_lh * k_lw, 0.25f), z1(std::size_t(24) * k_lh * k_lw, -0.5f);
       for (const std::vector<engine::Keyframe>& kfs :
            {std::vector<engine::Keyframe>{{0, z0, 1, k_lh, k_lw}},
@@ -100,8 +125,12 @@ int main() {
         enc.keyframes = kfs;
         const model::Request fl_req = engine::pack(enc, fl_in, fl_s);
         engine::request::write(fl_req, written_file);
+        const Safetensors dumped(written_file);
+        check::require(dumped.at("text").dtype == Dtype::bf16 &&
+                           dumped.at("text").shape == std::vector<std::int64_t>{k_text, model::text_dim},
+                       "request::write preserves BF16 text tensor shape and dtype");
         check::require(same(engine::request::read(written_file), fl_req),
-                       "FL2VA request with Kind::cond round-trips bit-for-bit");
+                       "FL2VA request with Kind::cond and non-zero BF16 text round-trips bit-for-bit");
       }
       fl_s.keyframe_until = 0.9f;
       enc.keyframes = {{0, z0, 1, k_lh, k_lw}};

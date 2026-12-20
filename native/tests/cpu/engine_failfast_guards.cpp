@@ -484,6 +484,17 @@ void test_ffmpeg_cli_preflight(const TempDir& tmp) {
   const auto [c_st, o_st] = run_cli(bin, {"render", "--decode=off", "--prompt", "hi", "-o", out_st, "--models", empty_models.string()});
   require(c_st == 1 && o_st.find("ffmpeg") == std::string::npos, ".safetensors output must not require ffmpeg: " + o_st);
 
+  const std::string req_st = (tmp.dir / "req.safetensors").string();
+  const auto [c_sr_req, o_sr_req] =
+      run_cli(bin, {"render", "--request", req_st, "--save-request", req_st, "-o", out_st});
+  require(c_sr_req == 1 && o_sr_req.find("--save-request cannot be combined with --request") != std::string::npos,
+          "--save-request + --request must fail fast: " + o_sr_req);
+
+  const auto [c_sr_shots, o_sr_shots] =
+      run_cli(bin, {"render", "--shots", "@" + shots_json.string(), "--save-request", req_st, "-o", out_mp4});
+  require(c_sr_shots == 1 && o_sr_shots.find("--save-request cannot be combined with --shots") != std::string::npos,
+          "--save-request + --shots must fail fast: " + o_sr_shots);
+
   os::set_env("TELA_FFMPEG", (tmp.dir / "missing_override").string().c_str());
   const auto [c_doc, o_doc] = run_cli(bin, {"doctor", "--json", "--models", empty_models.string()});
   require(o_doc.find("\"ffmpeg\": false") != std::string::npos && o_doc.find("TELA_FFMPEG") != std::string::npos,

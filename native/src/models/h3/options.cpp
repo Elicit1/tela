@@ -411,6 +411,11 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     else options.latent_upscaler = parse_latent_upscaler_spec(key, value);
   } else if (key == "stop-after-step") {
     options.stop_after_step = parse_nonneg_int(key, value);
+  } else if (key == "save-request") {
+    set_opt_path(options.save_request, key, value);
+    if (!options.save_request.empty() &&
+        ascii_lower(parse::utf8_from_path(options.save_request.extension())) != ".safetensors")
+      fail(key, value, "must end in .safetensors");
   } else if (key == "resume-step") {
     options.pack.resume_step = parse_nonneg_int(key, value);
   } else if (key == "plato-key") {
@@ -646,6 +651,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
       {"latent-upscaler", K::model_asset, H::bare_model_id, R::none, "latent_upscale_models", false, false, true},
       {"stop-after-step", K::integer, H::deny, R::latent_only},
+      {"save-request", K::host_path, H::deny},
       {"resume-step", K::integer, H::allow},
       {"plato-key", K::model_asset, H::deny, R::none, "plato_keys"},
       {"window-frames", K::integer, H::allow},

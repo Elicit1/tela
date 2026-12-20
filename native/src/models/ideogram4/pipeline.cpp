@@ -121,6 +121,7 @@ struct ConfigurePlan {
   std::size_t vram_budget_bytes = 0;
   plan::CudaGraph cuda_graph = plan::CudaGraph::auto_;
   bool is_oneshot = false;
+  bool is_decode = true;
   bool preload_aux = false;
 };
 
@@ -198,6 +199,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     plan.vram_budget_bytes = base.vram_budget_bytes;
     plan.cuda_graph = base.cuda_graph.value_or(plan::CudaGraph::auto_);
     plan.is_oneshot = base.is_oneshot;
+    plan.is_decode = base.is_decode;
     plan.preload_aux = base.is_preload_codecs;
     plan.loras = base.loras;
 
@@ -256,6 +258,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
       opts_ = plan.opts;
       cuda_graph_ = plan.cuda_graph;
       is_oneshot_ = plan.is_oneshot;
+      is_decode_ = plan.is_decode;
       preload_aux_ = plan.preload_aux;
       spill_dir_ = plan.spill_dir;
       if (is_oneshot_) {
@@ -290,6 +293,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
       opts_ = plan.opts;
       cuda_graph_ = plan.cuda_graph;
       is_oneshot_ = plan.is_oneshot;
+      is_decode_ = plan.is_decode;
       preload_aux_ = plan.preload_aux;
       spill_dir_ = plan.spill_dir;
       return;
@@ -335,6 +339,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     vram_budget_bytes_ = plan.vram_budget_bytes;
     cuda_graph_ = plan.cuda_graph;
     is_oneshot_ = plan.is_oneshot;
+    is_decode_ = plan.is_decode;
     preload_aux_ = plan.preload_aux;
     degraded_reason_ = "";
     configured_ = true;
@@ -751,11 +756,6 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     dit_.release_scratch();
     cleanup_dit_scratch.dismiss();
 
-    const auto t_dec0 = Clock::now();
-    pm.dit_ms = res.sample_ms;
-    pm.stage_ms = 0.0;
-    emit_progress(fn, ctx, TELA_STAGE_DECODE_START, steps, steps, 0, arch_.num_layers, final_w, final_h, 1, pm);
-
     const int ae_ch = arch_.ae_channels();
     const int dec_lat_h = grid_h * k_patch_size;
     const int dec_lat_w = grid_w * k_patch_size;
@@ -768,51 +768,70 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     gpu::sync_setup(stream);
     z_arena.release();
 
-    const std::size_t dec_need = flux2_vae::AutoEncoder::decode_working_bytes(gen_h, gen_w);
-    prepare_stage_vram(Stage::vae_decode, dec_need, stream);
-
-    std::vector<std::uint8_t> gen_rgb;
-    {
-      perf::Range nvtx_vae("vae_decode");
-      if (!vae_.has_decoder()) {
-        const Safetensors vae_st(vae_path_);
-        vae_.load_decoder(vae_st, stream);
-      }
-      const std::size_t dec_cap = remaining_budget_for(Stage::vae_decode);
-      gen_rgb = vae_.decode_device(dec_lat_dev, dec_lat_h, dec_lat_w, dec_cap, stream);
-      sample_peak();
+    pm.dit_ms = res.sample_ms;
+    if (!is_decode_) {
+      res.latent.resize(dec_lat_elems);
+      CUDA_CHECK(cudaMemcpyAsync(res.latent.data(), dec_lat_dev, dec_lat_elems * sizeof(float), cudaMemcpyDeviceToHost,
+                                 stream));
+      gpu::sync_download(stream);
+      res.latent_c = ae_ch;
+      res.latent_t = 1;
+      res.latent_h = dec_lat_h;
+      res.latent_w = dec_lat_w;
       dec_lat_arena.release();
-      const std::size_t free_after_dec =
-          vram::usable_bytes_or_fallback(device_, vram_mapped_bytes(), vram_budget_bytes_, vram_mapped_bytes());
-      if (is_oneshot_ || free_after_dec < (std::size_t(1) << 30)) {
-        vae_.release_decoder();
-      }
-    }
+      res.decode_ms = 0.0;
+      res.peak_bytes = peak_vram;
+    } else {
+      const auto t_dec0 = Clock::now();
+      pm.stage_ms = 0.0;
+      emit_progress(fn, ctx, TELA_STAGE_DECODE_START, steps, steps, 0, arch_.num_layers, final_w, final_h, 1, pm);
 
-    std::vector<std::uint8_t> final_rgb = std::move(gen_rgb);
-    if (has_mask) {
-      if (canvas.crop_plan.active) {
-        final_rgb = engine::inpaint::paste_back_crop(canvas.orig_rgb.data(), final_rgb.data(), canvas.orig_mask, 1,
-                                                     canvas.crop_plan, opts_.mask.feather_px);
-      } else {
-        final_rgb = engine::inpaint::composite_full(canvas.orig_rgb.data(), final_rgb.data(), canvas.orig_mask, 1,
-                                                    canvas.height, canvas.width, opts_.mask.feather_px);
-      }
-    } else if (!canvas.active) {
-      if (output_size && (final_w != gen_w || final_h != gen_h)) {
-        final_rgb = resize_rgb_bicubic(final_rgb.data(), gen_w, gen_h, final_w, final_h);
-      }
-      if (opts_.snapback && !refs.empty() && final_w == refs[0].width && final_h == refs[0].height) {
-        final_rgb = apply_snapback(final_rgb.data(), refs[0].rgb, final_w, final_h);
-      }
-    }
+      const std::size_t dec_need = flux2_vae::AutoEncoder::decode_working_bytes(gen_h, gen_w);
+      prepare_stage_vram(Stage::vae_decode, dec_need, stream);
 
-    res.decode_ms = elapsed_ms(t_dec0);
-    res.frames = std::move(final_rgb);
-    res.frame_count = 1;
-    res.width = final_w;
-    res.height = final_h;
-    res.peak_bytes = peak_vram;
+      std::vector<std::uint8_t> gen_rgb;
+      {
+        perf::Range nvtx_vae("vae_decode");
+        if (!vae_.has_decoder()) {
+          const Safetensors vae_st(vae_path_);
+          vae_.load_decoder(vae_st, stream);
+        }
+        const std::size_t dec_cap = remaining_budget_for(Stage::vae_decode);
+        gen_rgb = vae_.decode_device(dec_lat_dev, dec_lat_h, dec_lat_w, dec_cap, stream);
+        sample_peak();
+        dec_lat_arena.release();
+        const std::size_t free_after_dec =
+            vram::usable_bytes_or_fallback(device_, vram_mapped_bytes(), vram_budget_bytes_, vram_mapped_bytes());
+        if (is_oneshot_ || free_after_dec < (std::size_t(1) << 30)) {
+          vae_.release_decoder();
+        }
+      }
+
+      std::vector<std::uint8_t> final_rgb = std::move(gen_rgb);
+      if (has_mask) {
+        if (canvas.crop_plan.active) {
+          final_rgb = engine::inpaint::paste_back_crop(canvas.orig_rgb.data(), final_rgb.data(), canvas.orig_mask, 1,
+                                                       canvas.crop_plan, opts_.mask.feather_px);
+        } else {
+          final_rgb = engine::inpaint::composite_full(canvas.orig_rgb.data(), final_rgb.data(), canvas.orig_mask, 1,
+                                                      canvas.height, canvas.width, opts_.mask.feather_px);
+        }
+      } else if (!canvas.active) {
+        if (output_size && (final_w != gen_w || final_h != gen_h)) {
+          final_rgb = resize_rgb_bicubic(final_rgb.data(), gen_w, gen_h, final_w, final_h);
+        }
+        if (opts_.snapback && !refs.empty() && final_w == refs[0].width && final_h == refs[0].height) {
+          final_rgb = apply_snapback(final_rgb.data(), refs[0].rgb, final_w, final_h);
+        }
+      }
+
+      res.decode_ms = elapsed_ms(t_dec0);
+      res.frames = std::move(final_rgb);
+      res.frame_count = 1;
+      res.width = final_w;
+      res.height = final_h;
+      res.peak_bytes = peak_vram;
+    }
 
     const double total_ms = elapsed_ms(t_total0);
     perf::state().set_field("vram_plan", std::format("resident={}/{}", resident_blocks, arch_.num_layers));
@@ -830,7 +849,9 @@ class Ideogram4Pipeline final : public engine::Pipeline {
 
     pm.decode_ms = res.decode_ms;
     pm.stage_ms = total_ms;
-    emit_progress(fn, ctx, TELA_STAGE_DECODE_DONE, steps, steps, 0, arch_.num_layers, final_w, final_h, 1, pm);
+    if (is_decode_) {
+      emit_progress(fn, ctx, TELA_STAGE_DECODE_DONE, steps, steps, 0, arch_.num_layers, final_w, final_h, 1, pm);
+    }
     emit_progress(fn, ctx, TELA_STAGE_DONE, steps, steps, 0, arch_.num_layers, final_w, final_h, 1, pm);
     return res;
   }
@@ -952,6 +973,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
   std::size_t vram_budget_bytes_ = 0;
   plan::CudaGraph cuda_graph_ = plan::CudaGraph::auto_;
   bool is_oneshot_ = false;
+  bool is_decode_ = true;
   bool preload_aux_ = false;
   std::uint64_t aux_evictions_ = 0;
   std::uint64_t heap_parks_ = 0;

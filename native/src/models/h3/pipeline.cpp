@@ -711,6 +711,14 @@ class H3Pipeline final : public engine::Pipeline {
         engine::Codecs& codecs = ensure_codecs(stream);
         stop_text_prefault();
         models::h3::run_conditioning_and_pack(options_, model_, codecs, cache_, stream, s, out);
+        if (!options_.save_request.empty()) {
+          if (s.wplan.is_windowed())
+            throw engine::ValidationError(
+                "save-request: --save-request is not supported with windowed rendering (--window-frames 0)",
+                "save-request");
+          engine::request::write(s.request, options_.save_request);
+          log("request", "saved " + parse::utf8_from_path(options_.save_request));
+        }
         s.dit_peak_bytes = std::max(s.dit_peak_bytes, engine::current_vram_used_bytes(options_.device));
       }
     }

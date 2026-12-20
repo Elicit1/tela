@@ -462,6 +462,7 @@ struct Int8DeviceWeight {
     view = {.codes = mem.ptr, .scale = reinterpret_cast<float*>(mem.ptr + codes_bytes),
             .bias = bias_host.empty() ? nullptr : bias_dev.ptr, .rows = rows, .cols = cols};
     tela::linear::quantize_weight(tela::linear::Format::int8, w_fp32.ptr, std::nullopt, view, 0);
+    CUDA_CHECK(cudaStreamSynchronize(0));
   }
 };
 
