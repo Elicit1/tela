@@ -45,6 +45,13 @@ struct UpscalerSpec {
   bool operator==(const UpscalerSpec&) const = default;
 };
 
+struct InterpolatorSpec {
+  std::filesystem::path checkpoint;
+  std::optional<float> scale;
+  std::vector<std::pair<std::string, std::string>> params;
+  bool operator==(const InterpolatorSpec&) const = default;
+};
+
 struct ControlSchedule {
   float strength = 1.f;
   float start = 0.f;
@@ -113,6 +120,7 @@ struct Options {
   gpu::Overrides overrides;
   std::string text_quant;
   std::optional<UpscalerSpec> upscaler;
+  std::optional<InterpolatorSpec> interpolator;
   ControlSpec controlnet;
   tela::spectral::Config spectral;
   std::filesystem::path control;
@@ -158,6 +166,7 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
                                const std::filesystem::path& default_preset = {});
 PreviewSpec parse_preview_spec(std::string_view key, std::string_view value);
 UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value);
+InterpolatorSpec parse_interpolator_spec(std::string_view key, std::string_view value);
 ControlSpec parse_control_spec(std::string_view key, std::string_view value);
 void validate_control(const Options& opts, const ModelSpec& spec, bool require_media = true);
 void validate_dials(const Options& opts, const ModelSpec& spec);
@@ -188,6 +197,7 @@ bool render_stream(tela_engine* engine, const tela_inputs& inputs, const RenderI
 const std::atomic<bool>* cancel_flag(const tela_engine* engine) noexcept;
 ModelSpec active_model_spec(const tela_engine* engine) noexcept;
 std::optional<ModelSpec> active_upscaler_spec(const tela_engine* engine) noexcept;
+std::optional<ModelSpec> active_interpolator_spec(const tela_engine* engine) noexcept;
 enum class RefModKind : std::uint8_t { image, video, audio };
 
 struct RefModSource {

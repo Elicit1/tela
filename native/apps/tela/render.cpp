@@ -267,6 +267,7 @@ struct ProbedCliTarget {
   fs::path checkpoint;
   std::optional<engine::ProbedModel> probed;
   bool standalone_upscaler = false;
+  bool standalone_interpolator = false;
 };
 
 ProbedCliTarget probe_cli_target(const std::vector<std::string>& options) {
@@ -290,6 +291,11 @@ ProbedCliTarget probe_cli_target(const std::vector<std::string>& options) {
     out.standalone_upscaler = true;
     try {
       out.checkpoint = engine::resolve_upscaler_path(out.parsed.upscaler->checkpoint, roots, false);
+    } catch (...) {}
+  } else if (out.parsed.interpolator) {
+    out.standalone_interpolator = true;
+    try {
+      out.checkpoint = engine::resolve_interpolator_path(out.parsed.interpolator->checkpoint, roots, false);
     } catch (...) {}
   } else {
     for (const engine::Family& f : engine::families()) {
@@ -323,7 +329,8 @@ void run_dry_run(const RenderCli& cli) {
   const fetch::ScopedOffline no_fetch;
   validate_stop_preview_cli(cli);
   const ProbedCliTarget target = probe_cli_target(cli.spec.options);
-  const bool need_prompt = target.probed ? target.probed->spec.requires_prompt : !target.standalone_upscaler;
+  const bool need_prompt =
+      target.probed ? target.probed->spec.requires_prompt : !(target.standalone_upscaler || target.standalone_interpolator);
 
   std::vector<ShotEntry> shots;
   if (!cli.shots.empty()) {
@@ -549,7 +556,8 @@ void run_request(const RenderCli& cli) {
 void run_clips(const RenderCli& cli) {
   const ProbedCliTarget pre_target = probe_cli_target(cli.spec.options);
   const auto& pre_probed = pre_target.probed;
-  const bool need_prompt = pre_probed ? pre_probed->spec.requires_prompt : !pre_target.standalone_upscaler;
+  const bool need_prompt = pre_probed ? pre_probed->spec.requires_prompt
+                                      : !(pre_target.standalone_upscaler || pre_target.standalone_interpolator);
   if (need_prompt && (!cli.has_prompt || cli.spec.prompt.empty()) && !has_prompt_source(cli.spec.options))
     usage("--prompt is missing");
   for (const fs::path& g : cli.batch_guides) engine::check_file(g, "guide");
@@ -562,7 +570,7 @@ void run_clips(const RenderCli& cli) {
 
   check_audio_ref_mode(cli.refs.audios.size(), cli.spec.options);
   const bool target_is_h3 =
-      !pre_target.standalone_upscaler &&
+      !(pre_target.standalone_upscaler || pre_target.standalone_interpolator) &&
       (!pre_probed || (pre_probed->family && std::string_view(pre_probed->family->name) == "h3"));
   if (target_is_h3) {
     const float eff_cfg = cli.spec.cfg > 0.0f ? cli.spec.cfg : pre_target.parsed.cfg_scale;
@@ -584,8 +592,25 @@ void run_clips(const RenderCli& cli) {
   if (is_decode_disabled(cli.spec.options) && !is_latent_out)
     throw std::runtime_error("--decode=off outputs latents and requires -o <path.safetensors>");
   const bool is_upscaler = pre_target.standalone_upscaler || (pre_probed && pre_probed->spec.is_upscaler);
+  const bool is_interpolator = pre_target.standalone_interpolator || (pre_probed && pre_probed->spec.is_interpolator);
+  const bool has_interpolator = is_interpolator || pre_target.parsed.interpolator.has_value();
   const bool image_only_model = pre_probed && !pre_probed->spec.supports_video;
   const bool upscaler_image_in = is_upscaler && cli.refs.guides.empty() && !is_batch && !cli.refs.sheets.empty();
+  if (has_interpolator) {
+    if (is_image_out)
+      throw std::runtime_error("--interpolate requires video output (image output " + cli.output.string() +
+                               " is not supported)");
+    if (is_latent_out)
+      throw std::runtime_error("--interpolate cannot be combined with .safetensors latent output");
+    if (is_decode_disabled(cli.spec.options))
+      throw std::runtime_error("--interpolate requires decoded frames (remove --decode=off)");
+    if (!dub_source_video(cli.spec.options).empty())
+      throw std::runtime_error("--interpolate cannot be combined with --dub");
+    if (cli.spec.frames == 1)
+      throw std::runtime_error("--interpolate requires multi-frame video (--frames > 1)");
+    if (is_interpolator && cli.refs.guides.empty() && !is_batch)
+      throw std::runtime_error("--interpolate requires a video input (-i <video.mp4>)");
+  }
   if (is_image_out && !dub_source_video(cli.spec.options).empty())
     throw std::runtime_error("dub: --dub cannot write to image output " + parse::utf8_from_path(cli.output));
   if (is_image_out && (!cli.refs.guides.empty() || is_batch))
@@ -598,7 +623,7 @@ void run_clips(const RenderCli& cli) {
   if (is_image_out && est_frames > 1)
     throw std::runtime_error("image output " + cli.output.string() + " requires --frames 1");
   const int max_clip_frames = cli.spec.frames > 0 ? cli.spec.frames + 32 : 0;
-  const double clip_target_fps = is_upscaler ? 0.0 : 24.0;
+  const double clip_target_fps = (is_upscaler || is_interpolator) ? 0.0 : 24.0;
 
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
   const output_name::Spec out_spec{cli.output, eff_name, {}, is_batch, output_name::overwrite_enabled()};
@@ -673,12 +698,14 @@ void run_clips(const RenderCli& cli) {
   const engine::RenderMeta meta = engine::render_meta(engine.handle);
   const engine::ModelSpec live_spec = engine::active_model_spec(engine.handle);
   const std::optional<engine::ModelSpec> live_up_spec = engine::active_upscaler_spec(engine.handle);
+  const std::optional<engine::ModelSpec> live_interp_spec = engine::active_interpolator_spec(engine.handle);
   const fs::path remux_src = dub_source_video(cli.spec.options);
   const bool can_stream_source =
       live_spec.supports_streaming_source && !is_image_out && !is_latent_out && has_single_video_guide;
-  const bool can_stream_sink =
-      (live_up_spec ? live_up_spec->supports_streaming_sink : live_spec.supports_streaming_sink) &&
-      !is_image_out && !is_latent_out && remux_src.empty();
+  const bool sink_cap = live_interp_spec ? live_interp_spec->supports_streaming_sink
+                                         : (live_up_spec ? live_up_spec->supports_streaming_sink
+                                                         : live_spec.supports_streaming_sink);
+  const bool can_stream_sink = sink_cap && !is_image_out && !is_latent_out && remux_src.empty();
 
   tela_output_spec init_spec{};
   tela_get_output_spec(engine.handle, &init_spec);
@@ -907,8 +934,11 @@ void run_shots(const RenderCli& cli) {
         bool streamed_output = false;
         const engine::ModelSpec shot_spec = engine::active_model_spec(engine.handle);
         const std::optional<engine::ModelSpec> shot_up_spec = engine::active_upscaler_spec(engine.handle);
+        const std::optional<engine::ModelSpec> shot_interp_spec = engine::active_interpolator_spec(engine.handle);
         const bool can_stream_shot_sink =
-            (shot_up_spec ? shot_up_spec->supports_streaming_sink : shot_spec.supports_streaming_sink);
+            shot_interp_spec ? shot_interp_spec->supports_streaming_sink
+                             : (shot_up_spec ? shot_up_spec->supports_streaming_sink
+                                             : shot_spec.supports_streaming_sink);
         std::unique_ptr<engine::VideoWriter> shot_writer;
         if (can_stream_shot_sink) {
           engine::VideoWriterOptions wopts;

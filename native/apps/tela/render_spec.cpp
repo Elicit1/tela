@@ -141,7 +141,7 @@ std::optional<engine::ProbedModel> probe_in_roots(std::string_view model, std::s
   const fs::path model_st = parse::path_from_utf8(std::string(model) + ".safetensors");
   for (const parse::ModelRoot& rt : roots) {
     if (rt.dir.empty()) continue;
-    for (const char* folder : {"diffusion_models", "upscale_models"}) {
+    for (const char* folder : {"diffusion_models", "upscale_models", "frame_interpolation"}) {
       for (const fs::path& cand : {rt.dir / folder / model_name, rt.dir / folder / model_st}) {
         if (fs::exists(cand, ec))
           if (auto p = probe_cached(cand)) return p;
@@ -1150,6 +1150,7 @@ void partition_startup_options(std::span<const std::string> engine_options, Serv
     if (parse::split_pair(engine_options[i], true).key == "reset") scan_from = i + 1;
   bool has_preset_or_ckpt = false;
   bool has_active_upscaler = false;
+  bool has_active_interpolator = false;
   for (std::size_t i = scan_from; i < engine_options.size(); ++i) {
     const auto [k, v, has_eq] = parse::split_pair(engine_options[i], true);
     if (k == "preset" || k == "checkpoint") has_preset_or_ckpt = true;
@@ -1157,9 +1158,13 @@ void partition_startup_options(std::span<const std::string> engine_options, Serv
       const std::string low = ascii_lower(v);
       has_active_upscaler = (low != "off" && low != "none" && !low.empty());
     }
+    if (k == "interpolate" && has_eq) {
+      const std::string low = ascii_lower(v);
+      has_active_interpolator = (low != "off" && low != "none" && !low.empty());
+    }
   }
 
-  if (!has_preset_or_ckpt && !has_active_upscaler) {
+  if (!has_preset_or_ckpt && !has_active_upscaler && !has_active_interpolator) {
     std::error_code ec;
     const fs::path preset_path =
         !default_preset.empty()
@@ -1197,8 +1202,8 @@ std::vector<std::string> build_effective_options(const ServeOptionPolicy& policy
   if (!policy.startup_checkpoint.empty() && (resolved_ckpt.empty() || resolved_ckpt == policy.startup_checkpoint))
     eff.insert(eff.end(), policy.default_preset_options.begin(), policy.default_preset_options.end());
   eff.insert(eff.end(), policy.global_options.begin(), policy.global_options.end());
-  const bool suppress_startup_ckpt =
-      policy.startup_is_upscaler && !resolved_ckpt.empty() && resolved_ckpt == policy.startup_checkpoint;
+  const bool suppress_startup_ckpt = (policy.startup_is_upscaler || policy.startup_is_interpolator) &&
+                                     !resolved_ckpt.empty() && resolved_ckpt == policy.startup_checkpoint;
   const bool has_job_ckpt = has_option_key(job_opts, "checkpoint");
   if (!resolved_ckpt.empty() && !has_job_ckpt && !suppress_startup_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
   if (!target_family.empty() && target_family == policy.startup_family)
@@ -1288,7 +1293,7 @@ nlohmann::json scan_diffusion_models(std::span<const parse::ModelRoot> roots, st
   std::map<std::string, Entry> by_id;
   for (const parse::ModelRoot& rt : roots) {
     if (rt.dir.empty()) continue;
-    for (const char* folder : {"diffusion_models", "upscale_models"}) {
+    for (const char* folder : {"diffusion_models", "upscale_models", "frame_interpolation"}) {
       std::error_code ec;
       const fs::path diff_dir = rt.dir / folder;
       if (!fs::is_directory(diff_dir, ec)) continue;
@@ -1320,6 +1325,7 @@ nlohmann::json scan_diffusion_models(std::span<const parse::ModelRoot> roots, st
     data.push_back({{"id", e.id}, {"object", "model"}, {"created", e.created}, {"owned_by", "tela"},
                     {"family", e.family}, {"format", e.format}, {"bytes", e.bytes}, {"source", e.source},
                     {"upscaler", e.spec.is_upscaler},
+                    {"interpolator", e.spec.is_interpolator},
                     {"capabilities",
                      {{"image", e.spec.supports_image},
                       {"video", e.spec.supports_video},

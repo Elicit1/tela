@@ -31,9 +31,14 @@ struct tela_engine {
   tela::engine::ModelSpec upscaler_spec{};
   tela::engine::Options upscaler_options;
   std::uint64_t upscaler_ckpt_bytes = 0;
+  const tela::engine::Family* interpolator_family = nullptr;
+  tela::engine::ModelSpec interpolator_spec{};
+  tela::engine::Options interpolator_options;
+  std::uint64_t interpolator_ckpt_bytes = 0;
   bool is_ready = false;
   bool needs_reconfigure = false;
   bool standalone_upscaler = false;
+  bool standalone_interpolator = false;
   std::atomic<bool> cancelled{false};
   tela::engine::ProgressBandTracker progress_bands;
   mutable std::mutex status_mu;

@@ -310,6 +310,9 @@ std::string resolve_verified_model(const serve_detail::ServerCore& s, std::strin
   if (sp && sp->is_upscaler)
     throw BadRequest("'" + id + "' is an upscaler — pass it via 'upscaler' instead of 'model'", "model", 400,
                      "invalid_value");
+  if (sp && sp->is_interpolator)
+    throw BadRequest("'" + id + "' is a frame interpolator — pass it via 'interpolate' instead of 'model'", "model",
+                     400, "invalid_value");
   if (out_family) *out_family = resolve_family_for(s, id);
   if (out_spec) *out_spec = sp;
   return id;
@@ -328,12 +331,29 @@ std::optional<engine::ModelSpec> probe_upscaler_opt_spec(const serve_detail::Ser
   return std::nullopt;
 }
 
+std::optional<engine::ModelSpec> probe_interpolator_opt_spec(const serve_detail::ServerCore& s,
+                                                             std::span<const std::string> opts) {
+  const std::string raw = find_option_value(opts, "interpolate");
+  const std::string low = ascii_lower(raw);
+  if (raw.empty() || low == "off" || low == "none") return std::nullopt;
+  try {
+    const engine::InterpolatorSpec is = engine::parse_interpolator_spec("interpolate", raw);
+    const fs::path ckpt = engine::resolve_interpolator_path(is.checkpoint, active_roots(s), false);
+    if (const auto p = probe_cached(ckpt)) return p->spec;
+  } catch (...) {}
+  return std::nullopt;
+}
+
 bool validate_http_upscaler_and_prompt(const serve_detail::ServerCore& s, const RenderSpec& spec,
                                        const std::optional<engine::ModelSpec>& mspec, const engine::Family* family,
                                        bool has_prompt, bool is_video, bool is_json) {
   const auto up_spec = probe_upscaler_opt_spec(s, spec.options);
+  const auto interp_spec = probe_interpolator_opt_spec(s, spec.options);
   const bool standalone_up = spec.model.empty() && up_spec.has_value();
-  const bool require_prompt = standalone_up ? up_spec->requires_prompt : (mspec ? mspec->requires_prompt : true);
+  const bool standalone_interp = spec.model.empty() && !up_spec.has_value() && interp_spec.has_value();
+  const bool require_prompt = standalone_up ? up_spec->requires_prompt
+                                            : (standalone_interp ? interp_spec->requires_prompt
+                                                                 : (mspec ? mspec->requires_prompt : true));
   if (require_prompt && !has_prompt && !has_prompt_source(spec.options, family)) {
     throw BadRequest(is_json ? "missing required string field 'prompt'" : "missing required field 'prompt'", "prompt");
   }
@@ -343,7 +363,10 @@ bool validate_http_upscaler_and_prompt(const serve_detail::ServerCore& s, const 
     if (!is_video && !up_spec->supports_image)
       throw BadRequest("upscaler does not support single-frame image output", "upscaler");
   }
-  return standalone_up;
+  if (interp_spec && !is_video) {
+    throw BadRequest("interpolate requires multi-frame video output", "interpolate");
+  }
+  return standalone_up || standalone_interp;
 }
 
 std::string take_json_geometry_dim(nlohmann::json& j, const char* key) {

@@ -413,6 +413,17 @@ target_include_directories(tela_relayvsr SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_relayvsr PRIVATE TELA_STATIC)
 tela_apply_warnings(tela_relayvsr)
 
+add_library(tela_rife STATIC
+  src/models/rife/options.cpp
+  src/models/rife/ifnet.cpp
+  src/models/rife/pipeline.cpp
+  src/models/rife/kernels/ops.cu
+)
+target_link_libraries(tela_rife PUBLIC tela_engine_util)
+target_include_directories(tela_rife SYSTEM PRIVATE third_party)
+target_compile_definitions(tela_rife PRIVATE TELA_STATIC)
+tela_apply_warnings(tela_rife)
+
 add_library(tela_ideogram4 STATIC
   src/models/ideogram4/options.cpp
   src/models/ideogram4/lora_policy.cpp
@@ -512,7 +523,7 @@ target_compile_definitions(tela_engine_core PUBLIC TELA_STATIC)
 tela_apply_warnings(tela_engine_core)
 
 add_library(tela_engine_deps INTERFACE)
-target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr tela_ideogram4 tela_engine_util)
+target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr tela_rife tela_ideogram4 tela_engine_util)
 
 add_library(tela_engine STATIC $<TARGET_OBJECTS:tela_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(tela_engine PUBLIC tela_engine_deps)
@@ -777,6 +788,7 @@ if(TELA_TESTS)
   tela_add_test(cpu relayvsr_probe_and_validation tests/cpu/relayvsr_probe_and_validation.cpp tela_relayvsr)
   tela_add_test(cpu relayvsr_schedule_and_rope tests/cpu/relayvsr_schedule_and_rope.cpp tela_relayvsr)
   tela_add_test(cpu upscaler_cli_and_policy tests/cpu/upscaler_cli_and_policy.cpp tela_cli_support)
+  tela_add_test(cpu rife_cli_and_policy tests/cpu/rife_cli_and_policy.cpp tela_cli_support)
   tela_add_test(cpu residency tests/cpu/residency.cpp tela_vram)
   tela_add_test(cpu release_matrix tests/cpu/release_matrix.cpp tela_engine tela_ideogram4 tela_seedvr2 tela_relayvsr tela_qwen3vl)
   tela_add_test(cpu health_residency tests/cpu/health_residency.cpp tela_cli_support)
@@ -848,6 +860,7 @@ if(TELA_TESTS)
     streaming_video_io
     tokenizer_gemma
     upscaler_cli_and_policy
+    rife_cli_and_policy
     h3_preview_tae
     PROPERTIES LABELS "cpu;mt"
   )
@@ -859,6 +872,7 @@ if(TELA_TESTS)
   tela_add_test(l0 seedvr2_dit_and_graph tests/l0/seedvr2_dit_and_graph.cpp tela_seedvr2)
   tela_add_test(l0 kernels_attn_window2d tests/l0/kernels_attn_window2d.cpp tela_kernels)
   tela_add_test(l0 relayvsr_ops tests/l0/relayvsr_ops.cpp tela_relayvsr)
+  tela_add_test(l0 rife_ops tests/l0/rife_ops.cpp tela_rife)
   tela_add_test(l0 relayvsr_dit_and_flash_vae tests/l0/relayvsr_dit_and_flash_vae.cpp tela_relayvsr)
   tela_add_test(l0 relayvsr_streaming_parity tests/l0/relayvsr_streaming_parity.cpp tela_relayvsr)
   add_dependencies(test_relayvsr_streaming_parity tela-cli)

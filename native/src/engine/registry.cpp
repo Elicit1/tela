@@ -6,6 +6,7 @@
 #include "models/ideogram4/pipeline.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/relayvsr/pipeline.h"
+#include "models/rife/pipeline.h"
 #include "models/seedvr2/pipeline.h"
 
 #include <stdexcept>
@@ -31,6 +32,7 @@ std::span<const Family> builtin_families() {
       models::h3::family(),
       models::seedvr2::family(),
       models::relayvsr::family(),
+      models::rife::family(),
       models::ideogram4::family(),
   };
   return k_families;

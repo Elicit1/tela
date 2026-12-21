@@ -75,6 +75,7 @@ struct ModelSpec {
   bool supports_audio = false;
   bool requires_prompt = true;
   bool is_upscaler = false;
+  bool is_interpolator = false;
   bool supports_image = true;
   bool supports_controlnet = false;
   bool supports_dials = false;
@@ -103,6 +104,8 @@ struct RenderResult {
   int width = 0;
   int height = 0;
   float fps = 0.f;
+  int fps_num = 0;
+  int fps_den = 0;
   std::vector<float> audio;
   int audio_rate = 0;
   std::vector<float> latent;
@@ -245,6 +248,8 @@ const Family* probe_family_path(const std::filesystem::path& path);
 std::optional<ProbedModel> probe_model(const std::filesystem::path& path);
 std::filesystem::path resolve_upscaler_path(const std::filesystem::path& spec,
                                             std::span<const parse::ModelRoot> roots, bool emit_log = true);
+std::filesystem::path resolve_interpolator_path(const std::filesystem::path& spec,
+                                                std::span<const parse::ModelRoot> roots, bool emit_log = true);
 bool codec_gazer_available();
 
 inline double elapsed_ms(std::chrono::steady_clock::time_point t0) noexcept {

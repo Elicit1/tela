@@ -139,6 +139,7 @@ struct ServeOptionPolicy {
   std::vector<std::string> global_options, startup_family_options, default_preset_options;
   std::string startup_checkpoint, startup_family;
   bool startup_is_upscaler = false;
+  bool startup_is_interpolator = false;
 };
 
 namespace base64 {

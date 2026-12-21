@@ -183,12 +183,20 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   const std::string job_up = find_option_value(job.options, "upscaler");
   const std::string job_up_low = ascii_lower(job_up);
   const bool has_job_upscaler = !job_up.empty() && job_up_low != "off" && job_up_low != "none";
+  const std::string job_interp = find_option_value(job.options, "interpolate");
+  const std::string job_interp_low = ascii_lower(job_interp);
+  const bool has_job_interpolator = !job_interp.empty() && job_interp_low != "off" && job_interp_low != "none";
   const bool standalone_http_upscale =
       req_model.empty() &&
       (st.policy.startup_is_upscaler || (has_job_upscaler && job.prompt.empty() && !has_prompt_source(job.options)));
+  const bool standalone_http_interp =
+      req_model.empty() && !standalone_http_upscale &&
+      (st.policy.startup_is_interpolator ||
+       (has_job_interpolator && job.prompt.empty() && !has_prompt_source(job.options)));
+  const bool standalone_http_post = standalone_http_upscale || standalone_http_interp;
 
-  std::string resolved_ckpt = standalone_http_upscale ? std::string{} : st.policy.startup_checkpoint;
-  std::string target_family = standalone_http_upscale ? std::string{} : st.policy.startup_family;
+  std::string resolved_ckpt = standalone_http_post ? std::string{} : st.policy.startup_checkpoint;
+  std::string target_family = standalone_http_post ? std::string{} : st.policy.startup_family;
   std::optional<engine::ModelSpec> pre_spec;
   if (!req_model.empty() && ascii_lower(req_model) != "default" && ascii_lower(req_model) != "tela") {
     const fs::path ckpt_path = parse::resolve_model(req_model, "diffusion_models", st.model_roots, "checkpoint", true, false);
@@ -203,6 +211,12 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
       const fs::path up_ckpt = engine::resolve_upscaler_path(us.checkpoint, st.model_roots, false);
       if (auto p = probe_cached(up_ckpt)) pre_spec = p->spec;
     } catch (...) {}
+  } else if (standalone_http_interp && has_job_interpolator) {
+    try {
+      const engine::InterpolatorSpec is = engine::parse_interpolator_spec("interpolate", job_interp);
+      const fs::path interp_ckpt = engine::resolve_interpolator_path(is.checkpoint, st.model_roots, false);
+      if (auto p = probe_cached(interp_ckpt)) pre_spec = p->spec;
+    } catch (...) {}
   } else if (!st.policy.startup_checkpoint.empty()) {
     if (auto p = probe_cached(parse::path_from_utf8(st.policy.startup_checkpoint))) pre_spec = p->spec;
   }
@@ -212,7 +226,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
       pre_spec && pre_spec->supports_streaming_source && !is_image_out && has_single_video_guide;
   RefBundle eager_refs = refs;
   if (pre_stream_source) eager_refs.guides.clear();
-  LoadedRefs media = load_render_refs(eager_refs, job.frames, standalone_http_upscale ? 0.0 : 24.0);
+  LoadedRefs media = load_render_refs(eager_refs, job.frames, standalone_http_post ? 0.0 : 24.0);
   std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
   if (!job.preview.empty()) eff.push_back("preview=" + job.preview);
   if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
@@ -256,11 +270,13 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
 
     const engine::ModelSpec live_spec = engine::active_model_spec(st.engine);
     const std::optional<engine::ModelSpec> live_up_spec = engine::active_upscaler_spec(st.engine);
+    const std::optional<engine::ModelSpec> live_interp_spec = engine::active_interpolator_spec(st.engine);
     const bool can_stream_source =
         live_spec.supports_streaming_source && !is_image_out && has_single_video_guide;
-    const bool can_stream_sink =
-        (live_up_spec ? live_up_spec->supports_streaming_sink : live_spec.supports_streaming_sink) &&
-        !is_image_out && dub_source_video(eff).empty();
+    const bool sink_cap = live_interp_spec ? live_interp_spec->supports_streaming_sink
+                                           : (live_up_spec ? live_up_spec->supports_streaming_sink
+                                                           : live_spec.supports_streaming_sink);
+    const bool can_stream_sink = sink_cap && !is_image_out && dub_source_video(eff).empty();
 
     const std::atomic<bool>* cancel = engine::cancel_flag(st.engine);
     std::unique_ptr<engine::VideoReader> stream_reader;
@@ -488,11 +504,15 @@ int serve(const ServeConfig& cfg) {
       const engine::Options parsed = engine::parse_with_auto_preset(views);
       fs::path ckpt = parsed.checkpoint;
       bool standalone_up = false;
+      bool standalone_interp = false;
       if (!ckpt.empty()) {
         ckpt = parse::resolve_model(ckpt, "diffusion_models", st.model_roots, "checkpoint", true, false);
       } else if (parsed.upscaler) {
         standalone_up = true;
         ckpt = engine::resolve_upscaler_path(parsed.upscaler->checkpoint, st.model_roots, false);
+      } else if (parsed.interpolator) {
+        standalone_interp = true;
+        ckpt = engine::resolve_interpolator_path(parsed.interpolator->checkpoint, st.model_roots, false);
       } else {
         for (const engine::Family& f : engine::families()) {
           if (f.find_default_ckpt) {
@@ -512,6 +532,7 @@ int serve(const ServeConfig& cfg) {
               probed->spec.family ? std::string(probed->spec.family)
                                   : (probed->family ? std::string(probed->family->name) : std::string{});
           st.policy.startup_is_upscaler = standalone_up || probed->spec.is_upscaler;
+          st.policy.startup_is_interpolator = standalone_interp || probed->spec.is_interpolator;
         }
       }
     } catch (const std::exception& e) {
@@ -615,6 +636,7 @@ int serve(const ServeConfig& cfg) {
         {
           std::lock_guard<std::mutex> rlk(st.render_mu);
           st.policy.startup_is_upscaler = sp.is_upscaler;
+          st.policy.startup_is_interpolator = sp.is_interpolator;
           st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
         }
         { std::lock_guard<std::mutex> lk(meta_mu); active_model = loaded_name; startup_spec = sp; }

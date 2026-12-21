@@ -408,6 +408,12 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     else opts.upscaler = parse_upscaler_spec(norm, value);
     return true;
   }
+  if (norm == "interpolate") {
+    const std::string low = ascii_lower(value);
+    if (low == "off" || low == "none") opts.interpolator.reset();
+    else opts.interpolator = parse_interpolator_spec(norm, value);
+    return true;
+  }
   if (norm == "controlnet") {
     const std::string low = ascii_lower(value);
     opts.controlnet = (low == "off" || low == "none") ? ControlSpec{} : parse_control_spec(norm, value);
@@ -462,6 +468,8 @@ std::span<const OptionDef> option_defs() noexcept {
       {"cuda-graph", OptionKind::text, HttpPolicy::deny},
       {"upscaler", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "diffusion_models", false,
        false, true},
+      {"interpolate", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "frame_interpolation",
+       false, false, true},
       {"controlnet", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "model_patches", false,
        false, true},
       {"control", OptionKind::media_input, HttpPolicy::upload_only},
@@ -632,6 +640,7 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
   bool overrides_stack = false;
   std::filesystem::path explicit_checkpoint = has_reset ? std::filesystem::path{} : base.checkpoint;
   bool has_active_upscaler = (!has_reset && base.upscaler.has_value());
+  bool has_active_interpolator = (!has_reset && base.interpolator.has_value());
   for (std::size_t i = scan_from; i < pairs.size(); ++i) {
     const auto [k, v, has_eq] = parse::split_pair(pairs[i], true);
     if (k == "preset") has_preset = true;
@@ -644,12 +653,16 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
       const std::string low = parse::ascii_lower(v);
       has_active_upscaler = (low != "off" && low != "none" && !low.empty());
     }
+    if (k == "interpolate" && has_eq) {
+      const std::string low = parse::ascii_lower(v);
+      has_active_interpolator = (low != "off" && low != "none" && !low.empty());
+    }
   }
   const bool has_any_checkpoint = has_explicit_checkpoint || (!has_reset && !base.checkpoint.empty());
   std::filesystem::path auto_preset;
   std::vector<std::pair<int, std::string>> auto_preset_lines;
   bool skip_preset_checkpoint = false;
-  if (allow_auto_preset && !has_preset && !has_existing_session && !has_active_upscaler) {
+  if (allow_auto_preset && !has_preset && !has_existing_session && !has_active_upscaler && !has_active_interpolator) {
     const std::filesystem::path preset_file = resolve_default_preset(default_preset);
     std::error_code ec;
     const bool preset_exists = !preset_file.empty() && std::filesystem::is_regular_file(preset_file, ec);
@@ -779,6 +792,44 @@ UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value) {
   return spec;
 }
 
+InterpolatorSpec parse_interpolator_spec(std::string_view key, std::string_view value) {
+  if (value.empty()) fail(key, value, "wanted <name|path|off>[:x<mult>][:<k>=<v>|<flag>...]");
+
+  const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
+  if (tokens.empty() || tokens[0].empty()) fail(key, value, "missing interpolator checkpoint before ':'");
+
+  InterpolatorSpec spec;
+  spec.checkpoint = parse::path_from_utf8(tokens[0]);
+
+  for (std::size_t i = 1; i < tokens.size(); ++i) {
+    const std::string_view tok = tokens[i];
+    if (tok.empty()) fail(key, value, "empty modifier after ':'");
+    const std::size_t eq = tok.find('=');
+    if (eq == std::string_view::npos) {
+      if ((tok[0] == 'x' || tok[0] == 'X') && tok.size() > 1) {
+        if (spec.scale) fail(key, value, "duplicate multiplier modifier");
+        spec.scale = positive<float>(key, value, tok.substr(1));
+        continue;
+      }
+      std::string fk = ascii_lower(tok);
+      std::replace(fk.begin(), fk.end(), '_', '-');
+      for (const auto& [ek, _] : spec.params)
+        if (ek == fk) fail(key, value, "duplicate '" + fk + "' modifier");
+      spec.params.emplace_back(std::move(fk), "on");
+      continue;
+    }
+    if (eq == 0 || eq + 1 == tok.size())
+      fail(key, value, "modifier '" + std::string(tok) + "' must have non-empty key and value");
+    std::string mk = ascii_lower(tok.substr(0, eq));
+    std::replace(mk.begin(), mk.end(), '_', '-');
+    const std::string_view mv = tok.substr(eq + 1);
+    for (const auto& [ek, _] : spec.params)
+      if (ek == mk) fail(key, value, "duplicate '" + mk + "' modifier");
+    spec.params.emplace_back(std::move(mk), std::string(mv));
+  }
+  return spec;
+}
+
 ControlSpec parse_control_spec(std::string_view key, std::string_view value) {
   const std::size_t base_begin = parse::path_modifier_start(value, true);
   const std::vector<std::string_view> tail = split(value.substr(base_begin), ':');
@@ -788,6 +839,44 @@ ControlSpec parse_control_spec(std::string_view key, std::string_view value) {
   for (std::size_t i = 1; i < tail.size(); ++i)
     if (!tail[i].empty()) *fields[i - 1] = number<float>(key, value, tail[i]);
   validate_control_schedule(spec.schedule);
+  return spec;
+}
+
+InterpolatorSpec parse_interpolator_spec(std::string_view key, std::string_view value) {
+  if (value.empty()) fail(key, value, "wanted <name|path|off>[:x<mult>][:<k>=<v>|<flag>...]");
+
+  const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
+  if (tokens.empty() || tokens[0].empty()) fail(key, value, "missing interpolator checkpoint before ':'");
+
+  InterpolatorSpec spec;
+  spec.checkpoint = parse::path_from_utf8(tokens[0]);
+
+  for (std::size_t i = 1; i < tokens.size(); ++i) {
+    const std::string_view tok = tokens[i];
+    if (tok.empty()) fail(key, value, "empty modifier after ':'");
+    const std::size_t eq = tok.find('=');
+    if (eq == std::string_view::npos) {
+      if ((tok[0] == 'x' || tok[0] == 'X') && tok.size() > 1) {
+        if (spec.scale) fail(key, value, "duplicate multiplier modifier");
+        spec.scale = positive<float>(key, value, tok.substr(1));
+        continue;
+      }
+      std::string fk = ascii_lower(tok);
+      std::replace(fk.begin(), fk.end(), '_', '-');
+      for (const auto& [ek, _] : spec.params)
+        if (ek == fk) fail(key, value, "duplicate '" + fk + "' modifier");
+      spec.params.emplace_back(std::move(fk), "on");
+      continue;
+    }
+    if (eq == 0 || eq + 1 == tok.size())
+      fail(key, value, "modifier '" + std::string(tok) + "' must have non-empty key and value");
+    std::string mk = ascii_lower(tok.substr(0, eq));
+    std::replace(mk.begin(), mk.end(), '_', '-');
+    const std::string_view mv = tok.substr(eq + 1);
+    for (const auto& [ek, _] : spec.params)
+      if (ek == mk) fail(key, value, "duplicate '" + mk + "' modifier");
+    spec.params.emplace_back(std::move(mk), std::string(mv));
+  }
   return spec;
 }
 
