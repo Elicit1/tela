@@ -172,7 +172,10 @@ void check_control_options(const model::Options& opts, bool check_render_inputs)
   engine::check_file(opts.controlnet.path, "ControlNet");
   (void)model::controlnet::probe(Safetensors(opts.controlnet.path), opts.controlnet.path);
   check_control_compat(opts);
-  if (check_render_inputs) engine::check_file(opts.control, "control");
+  if (check_render_inputs) {
+    const std::vector<engine::ResolvedControlInput> resolved = engine::resolve_control_inputs(opts);
+    for (const engine::ResolvedControlInput& item : resolved) engine::check_file(item.path, "control");
+  }
 }
 
 void check_files(const model::Options& opts, bool check_render_inputs = false) {
@@ -1449,7 +1452,7 @@ void release_dit_host_pins(model::Model& model, cudaStream_t stream) {
 
 void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes, cudaStream_t stream,
                  std::size_t need_bytes, std::size_t headroom_bytes, const char* reason) {
-  const std::size_t budget = effective_budget_bytes(model, device, vram_budget_bytes);
+  std::size_t budget = effective_budget_bytes(model, device, vram_budget_bytes);
   const std::size_t mapped = model.heap.mapped() + model.branch_heap.mapped();
   if (mapped + need_bytes + headroom_bytes <= budget) {
     if (model.arena.capacity() > need_bytes) model.arena.release();
@@ -1460,8 +1463,13 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
   }
   model.liteca_cache.reset();
   model.arena.release();
-  const std::size_t keep_budget_bytes = budget > need_bytes + headroom_bytes ? budget - need_bytes - headroom_bytes : 0;
   bool evicted = false;
+  if (model.controlnet && model.controlnet->heap.mapped() > 0 && !model.controlnet->heap.is_parked()) {
+    model.controlnet->heap.park(stream, HostPin::unpinned);
+    evicted = true;
+    budget = effective_budget_bytes(model, device, vram_budget_bytes);
+  }
+  const std::size_t keep_budget_bytes = budget > need_bytes + headroom_bytes ? budget - need_bytes - headroom_bytes : 0;
   if (model.branch_heap.mapped() > 0 && mapped > keep_budget_bytes && !model.branch_heap.is_parked())
     model.branch_heap.park(stream, HostPin::unpinned), evicted = true;
   const std::size_t branch_mapped = model.branch_heap.mapped();
@@ -1476,11 +1484,6 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
         keep_bytes = w.non_block_bytes;
     }
     model.heap.set_resident(keep_bytes, stream, HostPin::unpinned);
-    evicted = true;
-  }
-  if (need_bytes + headroom_bytes > budget && model.controlnet && model.controlnet->heap.mapped() > 0 &&
-      !model.controlnet->heap.is_parked()) {
-    model.controlnet->heap.park(stream, HostPin::unpinned);
     evicted = true;
   }
   if (evicted && reason) {

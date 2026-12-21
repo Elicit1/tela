@@ -88,6 +88,22 @@ struct Request {
   std::vector<float> control_latent;
   std::vector<float> dial_shift;
   engine::ControlSchedule control;
+  struct ControlTrack {
+    std::vector<float> latent;
+    engine::ControlSchedule schedule;
+  };
+  std::vector<ControlTrack> extra_controls;
+
+  bool has_controls() const noexcept { return !control_latent.empty() || !extra_controls.empty(); }
+  std::size_t control_count() const noexcept {
+    return (control_latent.empty() ? 0 : 1) + extra_controls.size();
+  }
+  const std::vector<float>& control_latent_at(std::size_t idx) const noexcept {
+    return idx == 0 ? control_latent : extra_controls[idx - 1].latent;
+  }
+  const engine::ControlSchedule& control_schedule_at(std::size_t idx) const noexcept {
+    return idx == 0 ? control : extra_controls[idx - 1].schedule;
+  }
 
   bool has_cfg() const noexcept { return cfg_scale > 1.0f && !text_uncond.empty() && layout_uncond.rows > 0; }
   bool use_no_kf_layout(float sigma) const noexcept {
@@ -282,6 +298,9 @@ struct Buffers {
   int ring_capacity = 0;
   float* control_latent = nullptr;
   __nv_bfloat16* control_c = nullptr;
+  void* control_ring = nullptr;
+  std::size_t control_ring_bytes = 0;
+  int control_resident_blocks = 0;
 };
 
 struct Progress {

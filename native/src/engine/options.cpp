@@ -68,6 +68,25 @@ void apply_dial(Options& opts, std::string_view key, std::string_view value, boo
   else opts.dials.push_back(spec);
 }
 
+void apply_control(Options& opts, std::string_view key, std::string_view value, bool& has_controls) {
+  const std::string low = ascii_lower(value);
+  if (low == "off" || low == "none") {
+    opts.control.clear();
+    opts.controls.clear();
+    has_controls = true;
+    return;
+  }
+  const ControlInputSpec spec = parse_control_input_spec(key, value);
+  if (!has_controls) opts.controls.clear();
+  has_controls = true;
+  if (opts.controls.size() >= k_max_control_inputs)
+    throw ValidationError("controlnet: at most " + std::to_string(k_max_control_inputs) +
+                              " --control inputs are supported",
+                          "control");
+  opts.controls.push_back(spec);
+  opts.control = opts.controls.front().path;
+}
+
 void apply_spectral(Options& opts, std::string_view key, std::string_view value) {
   const std::string_view spec = trim(value);
   const std::size_t colon = spec.find(':');
@@ -420,7 +439,7 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     return true;
   }
   if (norm == "control") {
-    parse::set_opt_path(opts.control, norm, value);
+    apply_control(opts, norm, value, seen.has_controls);
     return true;
   }
   if (norm == "prompt-refs") {
@@ -472,7 +491,7 @@ std::span<const OptionDef> option_defs() noexcept {
        false, false, true},
       {"controlnet", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "model_patches", false,
        false, true},
-      {"control", OptionKind::media_input, HttpPolicy::upload_only},
+      {"control", OptionKind::media_input, HttpPolicy::upload_only, OptionRole::none, nullptr, true, false, true},
       {"prompt-refs", OptionKind::text, HttpPolicy::deny},
   };
   return k_defs;
@@ -842,47 +861,51 @@ ControlSpec parse_control_spec(std::string_view key, std::string_view value) {
   return spec;
 }
 
-InterpolatorSpec parse_interpolator_spec(std::string_view key, std::string_view value) {
-  if (value.empty()) fail(key, value, "wanted <name|path|off>[:x<mult>][:<k>=<v>|<flag>...]");
-
-  const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
-  if (tokens.empty() || tokens[0].empty()) fail(key, value, "missing interpolator checkpoint before ':'");
-
-  InterpolatorSpec spec;
-  spec.checkpoint = parse::path_from_utf8(tokens[0]);
-
-  for (std::size_t i = 1; i < tokens.size(); ++i) {
-    const std::string_view tok = tokens[i];
-    if (tok.empty()) fail(key, value, "empty modifier after ':'");
-    const std::size_t eq = tok.find('=');
-    if (eq == std::string_view::npos) {
-      if ((tok[0] == 'x' || tok[0] == 'X') && tok.size() > 1) {
-        if (spec.scale) fail(key, value, "duplicate multiplier modifier");
-        spec.scale = positive<float>(key, value, tok.substr(1));
-        continue;
-      }
-      std::string fk = ascii_lower(tok);
-      std::replace(fk.begin(), fk.end(), '_', '-');
-      for (const auto& [ek, _] : spec.params)
-        if (ek == fk) fail(key, value, "duplicate '" + fk + "' modifier");
-      spec.params.emplace_back(std::move(fk), "on");
-      continue;
-    }
-    if (eq == 0 || eq + 1 == tok.size())
-      fail(key, value, "modifier '" + std::string(tok) + "' must have non-empty key and value");
-    std::string mk = ascii_lower(tok.substr(0, eq));
-    std::replace(mk.begin(), mk.end(), '_', '-');
-    const std::string_view mv = tok.substr(eq + 1);
-    for (const auto& [ek, _] : spec.params)
-      if (ek == mk) fail(key, value, "duplicate '" + mk + "' modifier");
-    spec.params.emplace_back(std::move(mk), std::string(mv));
-  }
+ControlInputSpec parse_control_input_spec(std::string_view key, std::string_view value) {
+  const std::size_t base_begin = parse::path_modifier_start(value, true);
+  const std::vector<std::string_view> tail = split(value.substr(base_begin), ':');
+  if (tail.empty() || tail[0].empty() || tail.size() > 4) fail(key, value, "wanted file[:strength[:start[:end]]]");
+  ControlInputSpec spec{.path = parse::path_from_utf8(value.substr(0, base_begin + tail[0].size()))};
+  std::optional<float>* fields[3] = {&spec.strength, &spec.start, &spec.end};
+  for (std::size_t i = 1; i < tail.size(); ++i)
+    if (!tail[i].empty()) *fields[i - 1] = number<float>(key, value, tail[i]);
+  if (spec.strength && !(std::isfinite(*spec.strength) && *spec.strength >= 0.f))
+    throw ValidationError("controlnet: strength must be finite and 0 or more", "control");
+  if (spec.start && !(*spec.start >= 0.f && *spec.start <= 1.f))
+    throw ValidationError("controlnet: start must be in [0, 1]", "control");
+  if (spec.end && !(*spec.end >= 0.f && *spec.end <= 1.f))
+    throw ValidationError("controlnet: end must be in [0, 1]", "control");
+  if (spec.start && spec.end && *spec.start > *spec.end)
+    throw ValidationError("controlnet: wanted 0 <= start <= end <= 1", "control");
   return spec;
+}
+
+std::vector<ResolvedControlInput> resolve_control_inputs(const Options& opts) {
+  std::vector<ResolvedControlInput> out;
+  const ControlSchedule base = opts.controlnet.schedule;
+  if (!opts.controls.empty()) {
+    out.reserve(opts.controls.size());
+    for (const ControlInputSpec& item : opts.controls) {
+      ControlSchedule sched{
+          .strength = item.strength.value_or(base.strength),
+          .start = item.start.value_or(base.start),
+          .end = item.end.value_or(base.end),
+      };
+      validate_control_schedule(sched);
+      out.push_back({.path = item.path, .schedule = sched});
+    }
+    return out;
+  }
+  if (!opts.control.empty()) {
+    validate_control_schedule(base);
+    out.push_back({.path = opts.control, .schedule = base});
+  }
+  return out;
 }
 
 void validate_control(const Options& opts, const ModelSpec& spec, bool require_media) {
   const bool has_net = !opts.controlnet.empty();
-  const bool has_media = !opts.control.empty();
+  const bool has_media = !opts.controls.empty() || !opts.control.empty();
   if (!has_net && !has_media) return;
   if (!spec.supports_controlnet) {
     const std::string family = (spec.family && *spec.family) ? std::string(spec.family) : std::string("this model");
@@ -890,7 +913,12 @@ void validate_control(const Options& opts, const ModelSpec& spec, bool require_m
                           has_net ? "controlnet" : "control");
   }
   if (!has_net) throw ValidationError("controlnet: --control needs --controlnet <file>", "controlnet");
+  if (opts.controls.size() > k_max_control_inputs)
+    throw ValidationError("controlnet: at most " + std::to_string(k_max_control_inputs) +
+                              " --control inputs are supported",
+                          "control");
   validate_control_schedule(opts.controlnet.schedule);
+  (void)resolve_control_inputs(opts);
   if (require_media && !has_media)
     throw ValidationError("controlnet: --controlnet needs --control <image|video>", "control");
 }

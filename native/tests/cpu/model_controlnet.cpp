@@ -74,17 +74,33 @@ void test_engine_options_and_capability_gate() {
 
   const std::string_view off[] = {"controlnet=union.safetensors:2", "control=depth.mp4", "controlnet=off", "control=none"};
   const engine::Options cleared = engine::parse(off);
-  require(cleared.controlnet.empty() && cleared.control.empty(), "off/none clears controlnet and control");
+  require(cleared.controlnet.empty() && cleared.control.empty() && cleared.controls.empty(),
+          "off/none clears controlnet and control");
 
   const engine::OptionDef* cn_def = engine::find_option("controlnet");
   const engine::OptionDef* ctrl_def = engine::find_option("control");
+  const std::string_view multi[] = {"controlnet=union.safetensors:1.0:0:0.9", "control=depth.mp4",
+                                    "control=pose.mp4:0.8:0.1:0.7", "control=canny.mp4::0.2"};
+  const engine::Options multi_opts = engine::parse(multi);
+  require(multi_opts.controls.size() == 3 && multi_opts.control == "depth.mp4",
+          "repeatable --control parses up to three tracks");
+  const auto resolved = engine::resolve_control_inputs(multi_opts);
+  require(resolved.size() == 3 &&
+              resolved[0].schedule == engine::ControlSchedule{1.0f, 0.f, 0.9f} &&
+              resolved[1].schedule == engine::ControlSchedule{0.8f, 0.1f, 0.7f} &&
+              resolved[2].schedule == engine::ControlSchedule{1.0f, 0.2f, 0.9f},
+          "per-track schedules inherit omitted fields from --controlnet");
+  const std::string_view too_many[] = {"controlnet=union.safetensors", "control=a.mp4", "control=b.mp4",
+                                       "control=c.mp4", "control=d.mp4"};
+  expect_error([&] { (void)engine::parse(too_many); }, "at most 3", "four --control inputs rejected");
   require(cn_def != nullptr && cn_def->kind == engine::OptionKind::model_asset &&
               cn_def->http == engine::HttpPolicy::bare_model_id && cn_def->allow_colon_suffix &&
               cn_def->model_subdir != nullptr && std::string_view(cn_def->model_subdir) == "model_patches",
           "controlnet is registered in engine::option_defs with bare_model_id + allow_colon_suffix + model_patches");
   require(ctrl_def != nullptr && ctrl_def->kind == engine::OptionKind::media_input &&
-              ctrl_def->http == engine::HttpPolicy::upload_only,
-          "control is registered in engine::option_defs as upload_only media_input");
+              ctrl_def->http == engine::HttpPolicy::upload_only && ctrl_def->repeatable &&
+              ctrl_def->allow_colon_suffix,
+          "control is registered in engine::option_defs as repeatable upload_only media_input with colon suffix");
 
   for (const std::string_view removed : {"control-video", "control-strength", "control-start", "control-end"}) {
     require(engine::find_option(removed) == nullptr,
@@ -258,6 +274,15 @@ void test_schedule() {
                   " steps runs exactly the prefix of steps whose sigma is at or above shift(1 - end)");
     }
   }
+  model::Request multi_req = scheduled({0.8f, 0.f, 0.3f}, 10, 12.f);
+  multi_req.extra_controls.push_back({{0.f}, {0.6f, 0.7f, 1.f}});
+  require(model::controlnet::is_on_track(multi_req, 0, multi_req.sigmas[0]) &&
+              !model::controlnet::is_on_track(multi_req, 1, multi_req.sigmas[0]) &&
+              model::controlnet::is_on(multi_req, multi_req.sigmas[0]) &&
+              !model::controlnet::is_on(multi_req, multi_req.sigmas[5]) &&
+              model::controlnet::is_on_track(multi_req, 1, multi_req.sigmas[9]) &&
+              model::controlnet::is_on(multi_req, multi_req.sigmas[9]),
+          "multi-track control schedule activates each track on its own sigma window");
 }
 
 void test_skip_rows() {

@@ -360,24 +360,35 @@ std::vector<engine::Prompt> window_prompts(const model::Options& opts, model::Mo
   return win_prompts;
 }
 
-void encode_control(const model::Options& opts, model::Model& model, engine::Codecs& codecs, RenderState& s,
-                    cudaStream_t stream, engine::RenderResult& out) {
+}
+
+void encode_controls(const model::Options& opts, model::Model& model, engine::Codecs& codecs, RenderState& s,
+                     cudaStream_t stream, engine::RenderResult& out) {
+  s.control_latents.clear();
+  s.control_schedules.clear();
   if (opts.controlnet.empty()) return;
-  if (opts.control.empty())
+  const std::vector<engine::ResolvedControlInput> inputs = engine::resolve_control_inputs(opts);
+  if (inputs.empty())
     throw engine::ValidationError("controlnet: --controlnet needs --control <image|video>", "control");
   const auto c0 = Clock::now();
   const engine::Geometry& g = s.geometry;
-  const engine::ControlFrames cf = engine::load_control_frames(opts.control, g.frames, g.width, g.height);
-  ensure_vram(model, opts.device, opts.vram_budget_bytes, stream,
-              codecs.canvas_encode_scratch_bytes(g.frames, g.height, g.width), std::size_t(512) << 20);
-  s.control_latent = codecs.encode_canvas(cf.rgb.data(), cf.frames, cf.height, cf.width, model.arena, stream);
-  log("controlnet", std::format("control={} src={}x{}x{} canvas={}x{}x{} held_last={} strength={:g} start={:g} end={:g} ms={:.0f}",
-                                parse::utf8_from_path(opts.control.filename()), cf.src_width, cf.src_height, cf.src_frames,
-                                cf.width, cf.height, cf.frames, cf.held_last, opts.controlnet.schedule.strength,
-                                opts.controlnet.schedule.start, opts.controlnet.schedule.end, since_ms(c0)));
+  s.control_latents.reserve(inputs.size());
+  s.control_schedules.reserve(inputs.size());
+  for (std::size_t i = 0; i < inputs.size(); ++i) {
+    const engine::ResolvedControlInput& item = inputs[i];
+    const auto t0 = Clock::now();
+    const engine::ControlFrames cf = engine::load_control_frames(item.path, g.frames, g.width, g.height);
+    ensure_vram(model, opts.device, opts.vram_budget_bytes, stream,
+                codecs.canvas_encode_scratch_bytes(g.frames, g.height, g.width), std::size_t(512) << 20);
+    s.control_latents.push_back(codecs.encode_canvas(cf.rgb.data(), cf.frames, cf.height, cf.width, model.arena, stream));
+    s.control_schedules.push_back(item.schedule);
+    log("controlnet",
+        std::format("track={}/{} control={} src={}x{}x{} canvas={}x{}x{} held_last={} strength={:g} start={:g} end={:g} ms={:.0f}",
+                    i + 1, inputs.size(), parse::utf8_from_path(item.path.filename()), cf.src_width, cf.src_height,
+                    cf.src_frames, cf.width, cf.height, cf.frames, cf.held_last, item.schedule.strength,
+                    item.schedule.start, item.schedule.end, since_ms(t0)));
+  }
   out.encode_ms += since_ms(c0);
-}
-
 }
 
 void encode_guide_clips(const model::Options& opts, model::Model& model, engine::Codecs& codecs, RenderState& s,
@@ -480,8 +491,18 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
     s.request = is_pcrg ? pack_pcrg(*src_encoded, s.eff, s.geometry, pack_opts)
                         : (gazes ? pack_gaze(*src_encoded, *gazes, gaze_ms, s.eff, s.geometry, pack_opts)
                                  : engine::pack(*src_encoded, s.eff, s.eff_pack));
-    s.request.control_latent = std::move(s.control_latent);
-    s.request.control = opts.controlnet.schedule;
+    s.request.control_latent.clear();
+    s.request.extra_controls.clear();
+    if (!s.control_latents.empty()) {
+      s.request.control_latent = std::move(s.control_latents[0]);
+      s.request.control = s.control_schedules[0];
+      for (std::size_t i = 1; i < s.control_latents.size(); ++i)
+        s.request.extra_controls.push_back({std::move(s.control_latents[i]), s.control_schedules[i]});
+      s.control_latents.clear();
+      s.control_schedules.clear();
+    } else {
+      s.request.control = opts.controlnet.schedule;
+    }
     s.request.spectral = opts.spectral;
     model::coarse::check_request(s.request);
     out.pack_ms += since_ms(mark);
@@ -825,7 +846,7 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
     s.stage2_has_guide = cond.has_guide;
     s.stage2_is_pcrg = cond.is_pcrg;
   }
-  encode_control(opts, model, codecs, s, stream, out);
+  encode_controls(opts, model, codecs, s, stream, out);
   encode_guide_clips(opts, model, codecs, s, stream, out);
   pack_request(opts, model, codecs, cond, eff_budget_bytes, stream, s, out);
 }

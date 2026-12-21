@@ -96,9 +96,20 @@ void validate(const Request& r) {
     for (const auto& noise : noises)
       if (noise.size() != floats_of(latent)) fail(std::string(name) + " has a noise of " + std::to_string(noise.size()) + " values, the latent has " + std::to_string(floats_of(latent)));
   };
+  if (!r.extra_controls.empty() && r.control_latent.empty())
+    fail("extra_controls requires control_latent as track 0");
+  if (r.control_count() > engine::k_max_control_inputs)
+    fail("control_count exceeds " + std::to_string(engine::k_max_control_inputs));
   if (!r.control_latent.empty() && r.control_latent.size() != floats_of(video_shape(r)))
     fail("control_latent has " + std::to_string(r.control_latent.size()) + " values, the video latent has " +
          std::to_string(floats_of(video_shape(r))));
+  for (std::size_t i = 0; i < r.extra_controls.size(); ++i) {
+    const auto& tr = r.extra_controls[i];
+    if (tr.latent.size() != floats_of(video_shape(r)))
+      fail("control_latent_" + std::to_string(i + 1) + " has " + std::to_string(tr.latent.size()) +
+           " values, the video latent has " + std::to_string(floats_of(video_shape(r))));
+    engine::validate_control_schedule(tr.schedule);
+  }
   check_noise("step_noise_video", r.step_noise_video, video_shape(r));
   check_noise("step_noise_audio", r.step_noise_audio, audio_shape(r));
 }
@@ -287,6 +298,18 @@ model::Request read(const std::filesystem::path& file) {
     r.control_latent = in.take<float>("control_latent", Dtype::f32, video);
     const auto schedule = in.take<float>("control_schedule", Dtype::f32, {3});
     r.control = {.strength = schedule[0], .start = schedule[1], .end = schedule[2]};
+    if (in.has("control_count")) {
+      const std::int32_t count = in.scalar<std::int32_t>("control_count", Dtype::i32);
+      if (count < 1 || std::size_t(count) > engine::k_max_control_inputs)
+        in.fail("control_count", "must be in [1, 3]");
+      for (std::int32_t i = 1; i < count; ++i) {
+        const std::string lat_key = "control_latent_" + std::to_string(i);
+        const std::string sched_key = "control_schedule_" + std::to_string(i);
+        auto lat = in.take<float>(lat_key.c_str(), Dtype::f32, video);
+        const auto sc = in.take<float>(sched_key.c_str(), Dtype::f32, {3});
+        r.extra_controls.push_back({std::move(lat), {.strength = sc[0], .start = sc[1], .end = sc[2]}});
+      }
+    }
   }
   if (in.has("segments_uncond_no_kf") && in.has("positions_uncond_no_kf") && in.has("tags_uncond_no_kf")) {
     r.layout_uncond_no_kf = layout::regroup(read_segments(in, "segments_uncond_no_kf"),
@@ -360,9 +383,27 @@ void write(const model::Request& r, const std::filesystem::path& file) {
   const std::int64_t slg_mask = std::int64_t(r.guidance.slg_block_mask);
   tensors.emplace_back("guidance_slg_mask", scalar_view(Dtype::i64, slg_mask));
   const float schedule[3] = {r.control.strength, r.control.start, r.control.end};
+  std::vector<std::array<float, 3>> extra_schedules;
+  std::vector<std::string> extra_lat_keys, extra_sched_keys;
+  const std::int32_t control_count = std::int32_t(r.control_count());
   if (!r.control_latent.empty()) {
     tensors.emplace_back("control_latent", view<float>(Dtype::f32, video, r.control_latent));
     tensors.emplace_back("control_schedule", view<float>(Dtype::f32, {3}, std::span<const float>(schedule)));
+    if (!r.extra_controls.empty()) {
+      tensors.emplace_back("control_count", scalar_view(Dtype::i32, control_count));
+      extra_schedules.reserve(r.extra_controls.size());
+      extra_lat_keys.reserve(r.extra_controls.size());
+      extra_sched_keys.reserve(r.extra_controls.size());
+      for (std::size_t i = 0; i < r.extra_controls.size(); ++i) {
+        const auto& tr = r.extra_controls[i];
+        extra_schedules.push_back({tr.schedule.strength, tr.schedule.start, tr.schedule.end});
+        extra_lat_keys.push_back("control_latent_" + std::to_string(i + 1));
+        extra_sched_keys.push_back("control_schedule_" + std::to_string(i + 1));
+        tensors.emplace_back(extra_lat_keys.back(), view<float>(Dtype::f32, video, tr.latent));
+        tensors.emplace_back(extra_sched_keys.back(),
+                             view<float>(Dtype::f32, {3}, std::span<const float>(extra_schedules.back())));
+      }
+    }
   }
   write_safetensors(file, tensors);
 }

@@ -193,7 +193,19 @@ bool is_extend_modifier(std::string_view sfx) {
 
 std::pair<std::string_view, std::string_view> split_media_option_modifiers(std::string_view value,
                                                                             std::string_view key) {
-  const bool extend = ascii_lower(key) == "extend";
+  const std::string low_key = ascii_lower(key);
+  const bool extend = low_key == "extend";
+  const bool control = low_key == "control";
+  auto is_control_num = [](std::string_view sfx) noexcept {
+    if (sfx.empty()) return true;
+    bool has_digit = false;
+    for (const char ch : sfx) {
+      if (ch >= '0' && ch <= '9') has_digit = true;
+      else if (ch != '.' && ch != '+' && ch != '-' && ch != 'e' && ch != 'E') return false;
+    }
+    return has_digit;
+  };
+  int control_peeled = 0;
   std::size_t end = value.size();
   const std::size_t sep = value.find_last_of("/\\");
   const bool drive_relative =
@@ -207,6 +219,9 @@ std::pair<std::string_view, std::string_view> split_media_option_modifiers(std::
     if (sfx == "invert" || sfx.starts_with("grow=") || sfx.starts_with("feather=") ||
         (extend && is_extend_modifier(sfx))) {
       end = colon;
+    } else if (control && control_peeled < 3 && is_control_num(sfx)) {
+      end = colon;
+      ++control_peeled;
     } else {
       break;
     }

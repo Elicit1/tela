@@ -241,7 +241,7 @@ void check_request(const Request& request) {
   if (request.layout_no_kf.rows > 0 || request.layout_uncond_no_kf.rows > 0 || request.keyframe_until > 0.f ||
       request.cond_video_no_kf_rows > 0 || request.cond_audio_no_kf_rows > 0)
     reject("is incompatible with keyframe-until");
-  if (!request.control_latent.empty()) reject("is incompatible with --controlnet");
+  if (request.has_controls()) reject("is incompatible with --controlnet");
   spectral::validate_sigmas(request.sigmas);
   if (request.stop_after_step > 0) reject("is incompatible with an early stop (--stop-after-step)");
   if (!request.guidance.is_default()) reject("is incompatible with --guidance / --slg");

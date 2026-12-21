@@ -203,21 +203,32 @@ std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Form
   std::optional<Safetensors> overlay;
   detail::Load l = detail::make_load(path, file, stack, net->heap, stream, {}, overlay);
   l.root = k_root;
-  Heap scratch;
-  if (const ConversionBytes bytes = conversion_bytes(l, format, net->header.blocks); bytes.values > 0) {
-    l.stage = scratch.alloc(bytes.stage);
-    l.values = static_cast<float*>(scratch.alloc(bytes.values));
-  }
-  for (int n = 0; n < net->header.blocks; ++n) {
-    net->blocks.push_back(load_block(l, format, n, net->header.injection_layers[std::size_t(n)]));
-    net->block_at_layer[std::size_t(net->blocks.back().inject_layer)] = n;
-  }
   net->before_proj = detail::load_linear(l, {"diffusion_model." + at_block(0) + "before_proj", hidden, hidden},
                                          linear::Format::bf16);
   net->before_bias = detail::upload<float>(l, at_block(0) + "before_proj.bias", {hidden});
   l.root = "";
   net->proj_in = load_proj_in(l, net->header.in_channels);
   net->proj_in_bias = detail::upload<float>(l, std::string(k_root) + "proj_in.bias", {hidden});
+  net->non_block_bytes = net->heap.used();
+
+  l.root = k_root;
+  Heap scratch;
+  if (const ConversionBytes bytes = conversion_bytes(l, format, net->header.blocks); bytes.values > 0) {
+    l.stage = scratch.alloc(bytes.stage);
+    l.values = static_cast<float*>(scratch.alloc(bytes.values));
+  }
+  net->block_offset.reserve(std::size_t(net->header.blocks));
+  net->block_bytes.reserve(std::size_t(net->header.blocks));
+  for (int n = 0; n < net->header.blocks; ++n) {
+    const std::size_t off = round_up(net->heap.used(), std::size_t(256));
+    net->blocks.push_back(load_block(l, format, n, net->header.injection_layers[std::size_t(n)]));
+    const std::size_t len = net->heap.used() - off;
+    net->block_offset.push_back(off);
+    net->block_bytes.push_back(len);
+    net->max_block_bytes = std::max(net->max_block_bytes, len);
+    net->block_at_layer[std::size_t(net->blocks.back().inject_layer)] = n;
+  }
+  net->resident_blocks = net->header.blocks;
   gpu::sync_setup(stream);
   log("controlnet", std::format("loaded {} blocks={} in_channels={} post_norm={} format={} vram_mib={:.0f}",
                                 parse::utf8_from_path(path.filename()), net->header.blocks, net->header.in_channels,
@@ -227,11 +238,20 @@ std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Form
   return net;
 }
 
-bool is_on(const Request& request, float sigma) noexcept {
-  if (request.control_latent.empty() || request.control.strength == 0.f) return false;
-  const float hi = shift_sigma(1.f - request.control.start, 1.f, request.shift_video);
-  const float lo = shift_sigma(1.f - request.control.end, 1.f, request.shift_video);
+bool is_on_track(const Request& request, std::size_t track, float sigma) noexcept {
+  if (track >= request.control_count()) return false;
+  const engine::ControlSchedule& sched = request.control_schedule_at(track);
+  if (request.control_latent_at(track).empty() || sched.strength == 0.f) return false;
+  const float hi = shift_sigma(1.f - sched.start, 1.f, request.shift_video);
+  const float lo = shift_sigma(1.f - sched.end, 1.f, request.shift_video);
   return sigma >= lo - k_sigma_slack && sigma <= hi + k_sigma_slack;
+}
+
+bool is_on(const Request& request, float sigma) noexcept {
+  const std::size_t count = request.control_count();
+  for (std::size_t t = 0; t < count; ++t)
+    if (is_on_track(request, t, sigma)) return true;
+  return false;
 }
 
 bool receives_skip(layout::Kind kind) noexcept {
@@ -249,12 +269,84 @@ std::size_t mapped_bytes(const Model& model) noexcept { return model.controlnet 
 
 std::size_t used_bytes(const Model& model) noexcept { return model.controlnet ? model.controlnet->heap.used() : 0; }
 
-std::size_t buffer_bytes(int rows, std::size_t video_floats) noexcept {
-  return std::size_t(rows) * hidden * sizeof(bf16) + video_floats * sizeof(float);
+std::size_t non_block_bytes(const Model& model) noexcept {
+  return model.controlnet ? model.controlnet->non_block_bytes : 0;
 }
 
-void prepare(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
-  if (request.control_latent.empty()) return;
+std::size_t ring_slot_bytes(const Model& model) noexcept {
+  return model.controlnet ? round_up(model.controlnet->max_block_bytes, std::size_t(256)) : 0;
+}
+
+bool has_streamable_blocks(const Model& model) noexcept {
+  return model.controlnet && model.controlnet->header.blocks > 0 && model.controlnet->non_block_bytes > 0 &&
+         model.controlnet->block_offset.size() == std::size_t(model.controlnet->header.blocks);
+}
+
+std::size_t buffer_bytes(int rows, std::size_t video_floats, std::size_t control_count) noexcept {
+  return control_count * (std::size_t(rows) * hidden * sizeof(bf16) + video_floats * sizeof(float));
+}
+
+ResidencyPlan choose_residency(const Model& model, std::size_t remaining_vram) noexcept {
+  if (!model.controlnet) return {};
+  const ControlNet& net = *model.controlnet;
+  const int total = net.header.blocks;
+  const std::size_t used = net.heap.used();
+  if (total <= 0 || used == 0) return {total, used, 0};
+  if (!has_streamable_blocks(model) || used <= remaining_vram) return {total, used, 0};
+  const std::size_t slot = ring_slot_bytes(model);
+  int resident = 0;
+  std::size_t keep = net.non_block_bytes;
+  for (int r = total - 1; r >= 1; --r) {
+    const std::size_t candidate = net.block_offset[std::size_t(r)];
+    if (candidate + slot <= remaining_vram) {
+      resident = r;
+      keep = candidate;
+      break;
+    }
+  }
+  return {resident, keep, slot};
+}
+
+void apply_residency(Model& model, const ResidencyPlan& plan, cudaStream_t stream) {
+  if (!model.controlnet) return;
+  ControlNet& net = *model.controlnet;
+  const std::size_t used = net.heap.used();
+  if (used == 0) return;
+  const int total = net.header.blocks;
+  const std::size_t keep = plan.resident_blocks >= total ? used : plan.keep_bytes;
+  const bool changed =
+      net.heap.is_parked() || ((keep == used) ? (net.heap.mapped() < used) : (net.heap.mapped() != keep));
+  if (changed) {
+    net.heap.set_resident(keep, stream, HostPin::unpinned);
+    gpu::sync_setup(stream);
+  }
+  net.heap.pin_host_tail(keep);
+  net.resident_blocks = plan.resident_blocks;
+  net.stream_pieces = {};
+  if (plan.resident_blocks < total) {
+    net.stream_pieces.slot_bytes = plan.ring_bytes;
+    net.stream_pieces.copies.reserve(std::size_t(total - plan.resident_blocks));
+    for (int blk = plan.resident_blocks; blk < total; ++blk)
+      net.stream_pieces.copies.push_back(
+          net.heap.host_copies(net.block_offset[std::size_t(blk)], net.block_bytes[std::size_t(blk)]));
+    log("controlnet",
+        std::format("stream resident={}/{} streamed={} ring_mib={:.1f} heap_mib={:.1f}",
+                    plan.resident_blocks, total, total - plan.resident_blocks,
+                    double(plan.ring_bytes) / (1024.0 * 1024.0), double(net.heap.mapped()) / (1024.0 * 1024.0)));
+  }
+}
+
+ControlBlock rebase_control_block(const ControlBlock& src, std::uintptr_t old_base, std::uintptr_t new_base) {
+  ControlBlock dst = src;
+  dst.base = rebase_block(src.base, old_base, new_base);
+  dst.after_proj = rebase_linear(src.after_proj, old_base, new_base);
+  const std::intptr_t d = std::intptr_t(new_base) - std::intptr_t(old_base);
+  dst.after_bias = shift_ptr(src.after_bias, d);
+  return dst;
+}
+
+void prepare(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t) {
+  if (!request.has_controls()) return;
   if (!model.controlnet) throw std::runtime_error("controlnet: the request carries a control latent but no --controlnet is loaded");
   if (!model.weights.has_audio)
     throw std::runtime_error("controlnet: Fun ControlNet-Union is a video model; the loaded checkpoint is image-only");
@@ -262,10 +354,19 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
     throw std::runtime_error(
         "controlnet: --controlnet requires a pruned H3 checkpoint whose adaln_t_table matches the ControlNet's "
         "adaln_basis; use a pruned checkpoint or convert via `tela quantize`");
-  if (request.control_latent.size() != request.video.size())
-    throw std::runtime_error(std::format("controlnet: control latent has {} values, the video latent {}",
-                                         request.control_latent.size(), request.video.size()));
-  engine::validate_control_schedule(request.control);
+  if (!request.extra_controls.empty() && request.control_latent.empty())
+    throw std::runtime_error("controlnet: extra control tracks require track 0 control_latent");
+  const std::size_t count = request.control_count();
+  if (count > engine::k_max_control_inputs)
+    throw std::runtime_error(std::format("controlnet: {} control tracks exceed maximum {}", count,
+                                         engine::k_max_control_inputs));
+  for (std::size_t t = 0; t < count; ++t) {
+    const std::vector<float>& lat = request.control_latent_at(t);
+    if (lat.size() != request.video.size())
+      throw std::runtime_error(std::format("controlnet: control latent {} has {} values, the video latent {}", t,
+                                           lat.size(), request.video.size()));
+    engine::validate_control_schedule(request.control_schedule_at(t));
+  }
   const bool any_cache = attention.step_cache != plan::StepCache::off || attention.reuse_blocks > 0 ||
                          plan::ref_cache_active(attention, request.layout.plan);
   if (any_cache)
@@ -275,45 +376,79 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
   if (model.hessian_capture) throw std::runtime_error("controlnet: --capture-hessians is not supported with a ControlNet");
   if (attention.variant == plan::Variant::spark)
     perf::state().note("controlnet_dense_attention", "spark_plan_keyed_per_dit_block: control blocks run dense");
-  if (model.controlnet->heap.is_parked()) model.controlnet->heap.restore(stream);
 }
 
-void begin(Model& model, const Request& request, const layout::Layout& layout, cudaStream_t stream) {
+void begin(Model& model, const Request& request, const layout::Layout& layout, cudaStream_t stream, float sigma) {
   const ControlNet& net = *model.controlnet;
   Buffers& b = model.buffers;
   const int rows = layout.rows;
-  CUDA_CHECK(cudaMemcpyAsync(b.control_c, b.h, std::size_t(rows) * hidden * sizeof(bf16), cudaMemcpyDeviceToDevice,
-                             stream));
-  embed::patchify(b.control_latent, request.video_t, request.video_h, request.video_w, b.video_rows, stream);
-  for (const layout::Segment& s : layout.segments) {
-    bf16* to = b.control_c + std::size_t(layout.engine_row[std::size_t(s.begin)]) * hidden;
-    if (s.kind == layout::Kind::video)
-      embed::project(b.video_rows, s.end - s.begin, video_in, net.proj_in, net.proj_in_bias, to, stream);
-    else if (s.kind == layout::Kind::cond || s.kind == layout::Kind::ref_img)
-      embed::broadcast(net.proj_in_bias, s.end - s.begin, to, stream);
-  }
+  const std::size_t count = request.control_count();
+  const std::size_t c_stride = std::size_t(rows) * hidden;
+  const std::size_t v_stride = request.video.size();
   nn::Ctx c = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream);
-  dense(model, net.before_proj).forward(c, {b.control_c, rows, hidden}, {b.attn, rows, hidden});
-  embed::add_control_skip(b.attn, net.before_bias, 1.f, b.h, rows, b.control_c, stream);
+  for (std::size_t t = 0; t < count; ++t) {
+    if (sigma >= 0.f && !is_on_track(request, t, sigma)) continue;
+    bf16* c_ptr = b.control_c + t * c_stride;
+    const float* lat_ptr = b.control_latent + t * v_stride;
+    CUDA_CHECK(cudaMemcpyAsync(c_ptr, b.h, c_stride * sizeof(bf16), cudaMemcpyDeviceToDevice, stream));
+    embed::patchify(lat_ptr, request.video_t, request.video_h, request.video_w, b.video_rows, stream);
+    for (const layout::Segment& s : layout.segments) {
+      bf16* to = c_ptr + std::size_t(layout.engine_row[std::size_t(s.begin)]) * hidden;
+      if (s.kind == layout::Kind::video)
+        embed::project(b.video_rows, s.end - s.begin, video_in, net.proj_in, net.proj_in_bias, to, stream);
+      else if (s.kind == layout::Kind::cond || s.kind == layout::Kind::ref_img)
+        embed::broadcast(net.proj_in_bias, s.end - s.begin, to, stream);
+    }
+    dense(model, net.before_proj).forward(c, {c_ptr, rows, hidden}, {b.attn, rows, hidden});
+    embed::add_control_skip(b.attn, net.before_bias, 1.f, b.h, rows, c_ptr, stream);
+  }
 }
 
 void inject(Model& model, const Request& request, int block, const plan::Position& at, const Modulation& mod,
-            const layout::Layout& layout, cudaStream_t stream) {
+            const layout::Layout& layout, cudaStream_t stream, float sigma, Ring* control_ring) {
   const ControlNet& net = *model.controlnet;
   const int n = net.block_at_layer[std::size_t(block)];
   if (n < 0) return;
+  const std::size_t count = request.control_count();
+  bool any_active = false;
+  for (std::size_t t = 0; t < count; ++t) {
+    if (sigma < 0.f || is_on_track(request, t, sigma)) {
+      any_active = true;
+      break;
+    }
+  }
+  if (!any_active) return;
+
   Buffers& b = model.buffers;
-  const ControlBlock& cb = net.blocks[std::size_t(n)];
+  std::optional<Ring::Guard> guard;
+  ControlBlock local_cb;
+  const ControlBlock* cb = &net.blocks[std::size_t(n)];
+  if (n >= net.resident_blocks) {
+    if (!control_ring) throw std::logic_error("controlnet: control_ring not prepared for streamed control block");
+    guard.emplace(control_ring->lease(n - net.resident_blocks));
+    local_cb = rebase_control_block(*cb, net.heap.base_address() + net.block_offset[std::size_t(n)],
+                                    std::uintptr_t(guard->ptr));
+    cb = &local_cb;
+  }
+
   const plan::Position control_at{.step = at.step, .steps = at.steps, .block = block_count + n, .blocks = block_count,
                                   .layout = at.layout};
-  run_block(model, cb.base, control_at, mod, plan::Settings{}, b.control_c, stream, &layout);
+  const std::size_t c_stride = std::size_t(layout.rows) * hidden;
   nn::Ctx c = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream);
-  dense(model, cb.after_proj).forward(c, {b.control_c, layout.rows, hidden}, {b.attn, layout.rows, hidden});
-  for (const layout::Segment& s : layout.segments) {
-    if (!receives_skip(s.kind)) continue;
-    const std::size_t offset = std::size_t(layout.engine_row[std::size_t(s.begin)]) * hidden;
-    embed::add_control_skip(b.attn + offset, cb.after_bias, request.control.strength, b.h + offset, s.end - s.begin,
-                            b.h + offset, stream);
+  for (std::size_t t = 0; t < count; ++t) {
+    if (sigma >= 0.f && !is_on_track(request, t, sigma)) continue;
+    bf16* c_ptr = b.control_c + t * c_stride;
+    if (count > 1 && b.qkv_chunk > 0)
+      b.qkv_stats_valid[std::size_t(control_at.block) * k_qkv_branches + std::size_t(b.qkv_cfg_branch)] = false;
+    run_block(model, cb->base, control_at, mod, plan::Settings{}, c_ptr, stream, &layout);
+    dense(model, cb->after_proj).forward(c, {c_ptr, layout.rows, hidden}, {b.attn, layout.rows, hidden});
+    const float strength = request.control_schedule_at(t).strength;
+    for (const layout::Segment& s : layout.segments) {
+      if (!receives_skip(s.kind)) continue;
+      const std::size_t offset = std::size_t(layout.engine_row[std::size_t(s.begin)]) * hidden;
+      embed::add_control_skip(b.attn + offset, cb->after_bias, strength, b.h + offset, s.end - s.begin, b.h + offset,
+                              stream);
+    }
   }
 }
 

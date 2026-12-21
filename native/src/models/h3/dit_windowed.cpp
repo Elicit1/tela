@@ -1216,7 +1216,7 @@ Request make_window_request(const Request& base, std::span<const ContextWindow> 
 Result render_windowed(Model& model, const Request& base, std::span<const ContextWindow> windows,
                        const plan::Settings& attention, cudaStream_t stream, int seq_steps) {
   if (windows.empty()) throw std::runtime_error("sampler: render_windowed requires at least one window");
-  if (!base.control_latent.empty())
+  if (base.has_controls())
     throw std::runtime_error("sampler: render_windowed does not support --controlnet yet; use --window-frames 0 or lower --frames/--size");
   if (base.cfg_scale > 1.0f)
     throw std::runtime_error("sampler: render_windowed does not support CFG (--cfg > 1.0); use --cfg 1.0 or pass --window-frames 0");

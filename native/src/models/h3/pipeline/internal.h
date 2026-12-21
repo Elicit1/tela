@@ -106,7 +106,8 @@ struct RenderState {
   double stage2_gaze_ms = 0.0;
   bool stage2_has_guide = false;
   bool stage2_is_pcrg = false;
-  std::vector<float> control_latent;
+  std::vector<std::vector<float>> control_latents;
+  std::vector<engine::ControlSchedule> control_schedules;
   std::string name = "render";
   double prompt_ms = 0, sheet_ms = 0, guide_ms = 0, sound_ms = 0, keyframe_ms = 0, upscale_ms = 0;
   std::size_t dit_peak_bytes = 0;
@@ -158,6 +159,8 @@ engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Mode
 void resolve_inputs(const model::Options& opts, const model::Model& model, RenderState& s);
 void run_conditioning_and_pack(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                engine::Cache& cache, cudaStream_t stream, RenderState& s, engine::RenderResult& out);
+void encode_controls(const model::Options& opts, model::Model& model, engine::Codecs& codecs, RenderState& s,
+                     cudaStream_t stream, engine::RenderResult& out);
 void encode_guide_clips(const model::Options& opts, model::Model& model, engine::Codecs& codecs, RenderState& s,
                         cudaStream_t stream, engine::RenderResult& out);
 

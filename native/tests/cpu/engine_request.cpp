@@ -199,6 +199,15 @@ int main() {
       check::require(same(controlled_back, controlled) && controlled_back.control_latent == controlled.control_latent &&
                          controlled_back.control == controlled.control,
                      "control_latent and its schedule round-trip");
+      model::Request multi_controlled = controlled;
+      multi_controlled.extra_controls.push_back(
+          {std::vector<float>(controlled.video.size(), 0.5f), {.strength = 0.7f, .start = 0.2f, .end = 0.9f}});
+      engine::request::write(multi_controlled, written_file);
+      const model::Request multi_back = engine::request::read(written_file);
+      check::require(multi_back.extra_controls.size() == 1 &&
+                         multi_back.extra_controls[0].latent == multi_controlled.extra_controls[0].latent &&
+                         multi_back.extra_controls[0].schedule == multi_controlled.extra_controls[0].schedule,
+                     "multi-track control latents and schedules round-trip");
       model::Request guided = syn_req;
       guided.guidance.mode = model::CfgMode::apg;
       guided.guidance.apg_eta = 0.5f;

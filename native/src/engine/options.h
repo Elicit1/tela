@@ -52,11 +52,28 @@ struct InterpolatorSpec {
   bool operator==(const InterpolatorSpec&) const = default;
 };
 
+inline constexpr std::size_t k_max_control_inputs = 3;
+
 struct ControlSchedule {
   float strength = 1.f;
   float start = 0.f;
   float end = 1.f;
   bool operator==(const ControlSchedule&) const = default;
+};
+
+struct ControlInputSpec {
+  std::filesystem::path path;
+  std::optional<float> strength;
+  std::optional<float> start;
+  std::optional<float> end;
+  bool empty() const noexcept { return path.empty(); }
+  bool operator==(const ControlInputSpec&) const = default;
+};
+
+struct ResolvedControlInput {
+  std::filesystem::path path;
+  ControlSchedule schedule;
+  bool operator==(const ResolvedControlInput&) const = default;
 };
 
 struct ControlSpec {
@@ -124,6 +141,7 @@ struct Options {
   ControlSpec controlnet;
   tela::spectral::Config spectral;
   std::filesystem::path control;
+  std::vector<ControlInputSpec> controls;
   PromptRefs prompt_refs;
   std::vector<std::string> extra;
   std::vector<OptionEvent> history;
@@ -153,6 +171,7 @@ std::string preset_label(const Options& opts);
 struct RepeatState {
   bool has_loras = false;
   bool has_dials = false;
+  bool has_controls = false;
 };
 
 bool apply_option(Options& opts, std::string_view normalized_key, std::string_view value, RepeatState& seen);
@@ -168,6 +187,8 @@ PreviewSpec parse_preview_spec(std::string_view key, std::string_view value);
 UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value);
 InterpolatorSpec parse_interpolator_spec(std::string_view key, std::string_view value);
 ControlSpec parse_control_spec(std::string_view key, std::string_view value);
+ControlInputSpec parse_control_input_spec(std::string_view key, std::string_view value);
+std::vector<ResolvedControlInput> resolve_control_inputs(const Options& opts);
 void validate_control(const Options& opts, const ModelSpec& spec, bool require_media = true);
 void validate_dials(const Options& opts, const ModelSpec& spec);
 void validate_prompt_refs(const Options& opts, const ModelSpec& spec);

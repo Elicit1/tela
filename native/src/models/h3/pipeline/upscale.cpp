@@ -304,10 +304,6 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
         "latent-upscaler: --canvas/--mask needs a two-stage mode (:<S1>+<S2> or :denoise=<d>), a media --canvas and "
         "a --mask (or a TaoMate-RefVSR upsampler with --canvas and no --mask)",
         "latent-upscaler");
-  if (lu.active() && lu.mode != model::LatentUpscaleMode::upscale_only && !parsed.controlnet.empty())
-    throw engine::ValidationError(
-        "latent-upscaler: two-stage split/refine mode cannot be combined with --controlnet (use upscale-only :x2)",
-        "controlnet");
   const bool has_knots = has_explicit_knot_list(parsed);
   if (lu.active() && lu.mode == model::LatentUpscaleMode::split) {
     if (parsed.pack.denoise < 1.f - 1e-6f)
@@ -701,6 +697,8 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
     }
     if (!drop_kf && !opts.guide_clips.empty())
       encode_guide_clips(opts, model, codecs, s, stream, out);
+    if (!opts.controlnet.empty())
+      encode_controls(opts, model, codecs, s, stream, out);
   }
 
   const int steps2 = std::max(1, int(s.eff_pack.knots.size()) - 1);
