@@ -915,6 +915,31 @@ model::Request pack(const Encoded& e, const tela_inputs& inputs, const PackSetti
   return r;
 }
 
+void apply_guide_chroma(std::span<std::uint8_t> rgb, int frames, std::uint64_t seed, float strength, float seam,
+                        int taper) {
+  if (taper <= 0 || taper > frames || rgb.empty() || rgb.size() % (std::size_t(frames) * 3))
+    fail("guide-chroma: require RGB frames and taper no longer than the guide clip");
+  if (strength == 0.f) return;
+  const std::size_t pixels = rgb.size() / (3 * std::size_t(frames));
+  for (int t = 0; t < frames; ++t) {
+    const float u = float(std::max(0, t + 1 - (frames - taper))) / float(taper);
+    const float scale = (255.f * .15f) * std::lerp(strength, seam, u);
+    const std::size_t start = std::size_t(t) * pixels;
+    for (std::size_t i = start; i < start + pixels; ++i) {
+      const Words words = philox(i, 0x4348524du, seed);
+      float noise[2];
+      box_muller(words[0], words[1], noise);
+      const float cb = scale * noise[0], cr = scale * noise[1];
+      auto add = [](std::uint8_t& x, float delta) {
+        x = std::uint8_t(std::clamp(float(x) + delta, 0.f, 255.f) + .5f);
+      };
+      add(rgb[3 * i], 1.402f * cr);
+      add(rgb[3 * i + 1], -.344136f * cb - .714136f * cr);
+      add(rgb[3 * i + 2], 1.772f * cb);
+    }
+  }
+}
+
 int snap_window_tokens(int frames) {
   const int j = std::max(2, (frames - 5 + 8) / 17);
   return 5 * j + 2;

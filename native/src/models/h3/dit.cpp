@@ -68,11 +68,22 @@ int tag_of(layout::Kind kind) {
 }
 
 std::vector<float> video_row_timesteps(std::span<const float> mask, int frames, int h, int w, float stream_t,
-                                       float sigma, float pin, float diff_threshold) {
+                                       float sigma, float pin, float diff_threshold, const Request& request) {
   if (frames <= 0 || h <= 0 || w <= 0 || (h % patch) != 0 || (w % patch) != 0 || mask.empty()) return {};
-  if (std::all_of(mask.begin(), mask.end(), [](float m) { return m >= 1.f - 1e-3f; })) return {};
+  if (!request.prefix.count && std::all_of(mask.begin(), mask.end(), [](float m) { return m >= 1.f - 1e-3f; })) return {};
   const std::size_t expected = std::size_t(latent_channels) * std::size_t(frames) * std::size_t(h) * std::size_t(w);
   if (mask.size() != expected) throw std::runtime_error("request: video mask shape does not match latent dimensions");
+  if (request.prefix.count > 0) {
+    const auto& prefix = request.prefix;
+    const auto levels = prefix.levels(sigma, request.sigmas);
+    const std::size_t rows = std::size_t(h / patch) * (w / patch);
+    std::vector<float> out(std::size_t(frames) * rows, stream_t);
+    for (int t = 0; t < prefix.count; ++t) {
+      const float m = prefix.protect ? mask[std::size_t(t) * h * w] : levels.value[std::max(0, t + 5 - prefix.count)];
+      std::fill_n(out.begin() + std::size_t(t) * rows, rows, std::min(1.f - m * sigma, pin));
+    }
+    return out;
+  }
 
   const int ph = h / patch, pw = w / patch;
   const std::size_t hw = std::size_t(h) * std::size_t(w);
@@ -889,6 +900,22 @@ std::vector<hessian::LayerSpec> default_dit_layers(int blocks) {
   return out;
 }
 
+embed::PrefixLevels PrefixMask::levels(float sigma, std::span<const float> sigmas) const {
+  if (count <= 0) return {};
+  float below = 0.f;
+  const float limit = sigma - std::max(1e-7f, sigma * 1e-6f);
+  for (const float s : sigmas)
+    if (s > below && s < limit) below = s;
+  const float ratio = sigma > 0.f ? below / sigma : 0.f;
+  const int taper = std::min(4, count);
+  embed::PrefixLevels out{};
+  for (int i = 0; i <= taper; ++i) {
+    const float base = 1.f - (1.f - strength) * float(i) / float(taper);
+    out.value[4 - taper + i] = std::ceil(std::max(strength, base * ratio) * 256.f) / 256.f;
+  }
+  return out;
+}
+
 StepView step_view(const Request& request, const EvalPoint& eval) {
   return {&request.active_layout(eval.sigma), request.video_h, request.video_w,
           {eval.sigma, eval.sigma, eval.sigma_next, eval.sigma_next}};
@@ -906,7 +933,7 @@ Modulation assign_modulation(const Request& request, const StepView& view, float
   const float t_a = 1.f - shift_sigma(sigma_audio, request.shift_video, request.shift_audio);
   const std::vector<float> video_rows_t =
       video_row_timesteps(request.mask_video, request.video_t, view.video_h, view.video_w, t_v, sigma_v,
-                          std::max(t_v, k_visual_pin), diff_threshold);
+                          std::max(t_v, k_visual_pin), diff_threshold, request);
   const std::vector<float> audio_frames_t =
       frame_timesteps(request.mask_audio, request.audio_t, std::size_t(audio_in) * audio_streams, t_a, 1.f - t_a,
                       std::max(t_a, k_audio_pin));

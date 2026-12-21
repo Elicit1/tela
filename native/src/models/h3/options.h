@@ -67,6 +67,20 @@ struct LatentUpscalerSpec {
 
 using LatentUpscaleMode = LatentUpscalerSpec::Mode;
 
+struct GuideChroma {
+  float strength = 0.f;
+  float seam = 0.f;
+  int taper = 0;
+};
+
+struct PrefixSpec {
+  std::filesystem::path latent;
+  std::filesystem::path anchor;
+  int frames = 0;
+  float strength = 0.f;
+  bool protect = false;
+};
+
 struct Options : engine::Options {
   Options() {
     text_encoder = k_text_int8_file;
@@ -97,6 +111,9 @@ struct Options : engine::Options {
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;
   std::vector<engine::GuideClipSpec> guide_clips;
+  GuideChroma guide_chroma;
+  PrefixSpec prefix;
+  std::filesystem::path save_base_latent;
   std::filesystem::path canvas;
   std::filesystem::path dub;
   engine::MaskSpec mask;

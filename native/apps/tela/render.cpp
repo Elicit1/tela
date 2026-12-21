@@ -241,6 +241,13 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       if (!t.empty() && t.front() != '#') cli.batch_guides.emplace_back(t);
     }
   }
+  const auto base_latent = find_option_value(cli.spec.options, "save-base-latent");
+  if (!is_off_token(base_latent)) {
+    if (!cli.request.empty() || !cli.shots.empty() || !cli.batch_guides.empty())
+      usage("--save-base-latent requires a single render without --request");
+    if (!cli.output.empty() && fs::weakly_canonical(parse::path_from_utf8(base_latent)) == fs::weakly_canonical(cli.output))
+      usage("--save-base-latent needs a path different from --output");
+  }
   const std::string save_req = find_option_value(cli.spec.options, "save-request");
   const bool has_save_request = !is_off_token(save_req);
   if (has_save_request && !cli.request.empty()) usage("--save-request cannot be combined with --request");

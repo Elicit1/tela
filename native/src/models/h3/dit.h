@@ -9,6 +9,7 @@
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
 #include "models/h3/layout.h"
+#include "models/h3/kernels/dit_embed.h"
 #include "lora/lora.h"
 #include "models/h3/ref_lora.h"
 #include "models/common/guidance.h"
@@ -51,6 +52,16 @@ struct ControlNet;
 struct LiteCaPass;
 namespace hessian { class Capture; struct LayerSpec; }
 
+struct PrefixMask {
+  int count = 0;
+  float strength = 0.f;
+  bool protect = false;
+  std::vector<float> original_first;
+
+  bool dynamic() const { return count > 0 && !protect; }
+  embed::PrefixLevels levels(float sigma, std::span<const float> sigmas) const;
+};
+
 struct Request {
   layout::Layout layout;
   std::vector<__nv_bfloat16> text;
@@ -65,6 +76,7 @@ struct Request {
   std::vector<float> noise_video, noise_audio;
   std::vector<float> clean_video, clean_audio;
   std::vector<float> mask_video, mask_audio;
+  PrefixMask prefix;
   std::vector<std::vector<float>> step_noise_video, step_noise_audio;
   std::vector<float> sigmas;
   Sampler sampler = Sampler::lcm;

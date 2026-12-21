@@ -8,6 +8,12 @@
 
 namespace tela::embed {
 
+struct PrefixLevels {
+  float value[5];
+};
+
+void update_prefix(float* mask, int frames, std::size_t hw, int count, PrefixLevels levels, cudaStream_t stream);
+
 void patchify(const float* latent, int t, int h, int w, float* rows, cudaStream_t stream);
 
 void pack_audio(const float* latent, int a, float scale, float* rows, cudaStream_t stream);

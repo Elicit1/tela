@@ -2,6 +2,7 @@
 
 #include "core/log.h"
 #include "core/perf.h"
+#include "core/safetensors.h"
 #include "engine/inpaint.h"
 #include "models/common/fit.h"
 #include "models/common/liteca.h"
@@ -277,7 +278,35 @@ void resolve_latent_upscaler_mode(model::LatentUpscalerSpec& spec, bool has_spat
   }
 }
 
+void write_base_latent(const std::filesystem::path& path, const model::Request& request, const model::Result& result) {
+  if (result.video.empty() || request.video_t <= 0 || request.video_h <= 0 || request.video_w <= 0)
+    throw engine::ValidationError("save-base-latent: missing video tensor", "save-base-latent");
+  const auto audio = unscale_audio_latent(result.audio, request.audio_scale);
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  auto add = [&](const char* name, const std::vector<float>& data, std::vector<std::int64_t> shape) {
+    if (!std::ranges::all_of(data, [](float x) { return std::isfinite(x); }))
+      throw engine::ValidationError(std::format("save-base-latent: non-finite {}", name), "save-base-latent");
+    tensors.emplace_back(name, TensorView{Dtype::f32, std::move(shape), reinterpret_cast<const std::byte*>(data.data()),
+                                          data.size() * sizeof(float)});
+  };
+  add("video", result.video, {model::latent_channels, request.video_t, request.video_h, request.video_w});
+  const std::vector<std::int64_t> shape{model::audio_in, model::audio_streams, request.audio_t};
+  if (!audio.empty()) add("audio", audio, shape);
+  if (!result.audio_state.empty()) add("audio_state", result.audio_state, shape);
+  const std::vector<std::pair<std::string, std::string>> metadata{
+      {"format", "tela_av_latent_v1"}, {"family", "h3"}, {"stage", "base"}};
+  write_safetensors(path, tensors, metadata);
+}
+
 void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common) {
+  if (!parsed.save_base_latent.empty()) {
+    if (parsed.save_base_latent == parsed.canvas || parsed.save_base_latent == parsed.save_request)
+      throw engine::ValidationError("save-base-latent: use a distinct output file", "save-base-latent");
+    if (parsed.latent_upscaler.active() && !parsed.canvas.empty() && parsed.mask.empty() &&
+        (parsed.latent_upscaler.mode == model::LatentUpscaleMode::refine ||
+         parsed.latent_upscaler.mode == model::LatentUpscaleMode::refvsr))
+      throw engine::ValidationError("save-base-latent: standalone refine skips the base pass", "save-base-latent");
+  }
   const auto& lu = parsed.latent_upscaler;
   if (lu.active() && common.upscaler.has_value())
     throw engine::ValidationError("latent-upscaler: cannot be combined with pixel --upscaler", "latent-upscaler");

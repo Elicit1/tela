@@ -420,8 +420,11 @@ void encode_guide_clips(const model::Options& opts, model::Model& model, engine:
         clip.audio_samples > 0 && clip.audio_rate > 0;
     if (spec.mode == engine::AnchorMode::mask)
       engine::validate_mask_bridge_span(resolved, snapped, g.frames, want_audio);
-    const engine::ControlFrames cf =
+    engine::ControlFrames cf =
         engine::fit_control_frames(clip.frames.data(), snapped, clip.width, clip.height, snapped, g.width, g.height);
+    const auto& chroma = opts.guide_chroma;
+    if (chroma.taper)
+      engine::apply_guide_chroma(cf.rgb, snapped, s.eff.seed, chroma.strength, chroma.seam, chroma.taper);
     ensure_vram(model, opts.device, opts.vram_budget_bytes, stream,
                 codecs.canvas_encode_scratch_bytes(snapped, g.height, g.width), std::size_t(512) << 20);
     engine::Keyframe kf;
@@ -790,6 +793,8 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
         std::format("resume-step={} must be < total steps ({})", s.eff_pack.resume_step, steps), "resume-step");
   s.wplan = plan_h3_windows(opts, model, s.geometry, s.refmod_blocks, s.eff_attn, steps, s.eff.cfg_scale,
                             !opts.dwd_adapter.empty() && !s.two_stage.active);
+  if (!opts.prefix.latent.empty() && s.wplan.is_windowed())
+    throw engine::ValidationError("--prefix-latent cannot use automatic context windows", "prefix-latent");
   if (opts.spectral.active()) {
     if (s.wplan.is_windowed()) throw engine::ValidationError("spectral: is incompatible with windowed mode", "spectral");
     model::coarse::check_shape(opts.spectral, s.geometry.video_t, s.geometry.height / model::latent_pixels,
@@ -865,6 +870,7 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
   encode_controls(opts, model, codecs, s, stream, out);
   encode_guide_clips(opts, model, codecs, s, stream, out);
   pack_request(opts, model, codecs, cond, eff_budget_bytes, stream, s, out);
+  if (!opts.prefix.latent.empty()) apply_latent_prefix(opts, s.request);
 }
 
 }

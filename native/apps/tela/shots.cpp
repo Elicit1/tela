@@ -228,6 +228,8 @@ void validate_shots_upfront(const RenderSpec& base, const RefBundle& base_refs, 
     if (const std::string lkey = active_latent_only_key(sh.spec.options, family); !lkey.empty())
       throw BadRequest(tag + "cannot use --" + lkey + " in --shots", "shots");
     if (is_decode_disabled(sh.spec.options)) throw BadRequest(tag + "cannot use --decode=off in --shots", "shots");
+    if (!is_off_token(find_option_value(sh.spec.options, "save-base-latent")))
+      throw BadRequest(tag + "cannot use --save-base-latent in --shots", "shots");
     if (!is_off_token(find_option_value(sh.spec.options, "save-request")))
       throw BadRequest(tag + "cannot use --save-request in --shots", "shots");
     const RefBundle& eff_refs = sh.has_refs ? sh.refs : base_refs;

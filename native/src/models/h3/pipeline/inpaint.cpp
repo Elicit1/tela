@@ -12,6 +12,7 @@
 #include <cmath>
 #include <format>
 #include <limits>
+#include <numbers>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -108,6 +109,120 @@ CanvasState read_latent_canvas(const model::Options& opts, const tela_inputs& ef
   return next;
 }
 
+void check_tela_av_latent(const Safetensors& st, const char* label) {
+  const auto& meta = st.metadata();
+  const auto fmt = meta.find("format");
+  const auto fam = meta.find("family");
+  const auto stage = meta.find("stage");
+  if (fmt == meta.end() || fmt->second != "tela_av_latent_v1" || fam == meta.end() || fam->second != "h3" ||
+      stage == meta.end() || stage->second != "base")
+    throw engine::ValidationError(std::format("{}: expected tela_av_latent_v1 h3 base latent", label), label);
+}
+
+}
+
+void apply_latent_prefix(const model::Options& opts, model::Request& req) {
+  if (opts.prefix.latent.empty()) return;
+  if (req.video_t <= 0 || req.video_h <= 0 || req.video_w <= 0 || req.audio_t <= 0)
+    throw engine::ValidationError("prefix-latent: target request has invalid latent dimensions", "prefix-latent");
+  const int count = engine::latent_frames(opts.prefix.frames);
+  if (count < 2 || count >= req.video_t)
+    throw engine::ValidationError(std::format("prefix-latent: context {} frames ({} latent) must fit inside {}",
+                                              opts.prefix.frames, count, req.video_t),
+                                  "prefix-latent");
+  const Safetensors st(opts.prefix.latent);
+  check_tela_av_latent(st, "prefix-latent");
+  if (!st.has("video") || !st.has("audio"))
+    throw engine::ValidationError("prefix-latent: missing 'video' or 'audio' tensor", "prefix-latent");
+  const TensorView& vinfo = st.at("video");
+  if (!is_float_dtype(vinfo.dtype) || vinfo.shape.size() != 4 || vinfo.shape[0] != model::latent_channels ||
+      vinfo.shape[2] != req.video_h || vinfo.shape[3] != req.video_w)
+    throw engine::ValidationError("prefix-latent: video tensor shape or dtype mismatch", "prefix-latent");
+  const int src_t = int(vinfo.shape[1]);
+  if (src_t < count || (src_t - count) % 5 != 0)
+    throw engine::ValidationError("prefix-latent: source video tail is not phase-aligned", "prefix-latent");
+  const std::vector<float> src_v = read_as<float>(st, "video");
+  if (!std::ranges::all_of(src_v, [](float x) { return std::isfinite(x); }))
+    throw engine::ValidationError("prefix-latent: non-finite video tensor", "prefix-latent");
+
+  const TensorView& ainfo = st.at("audio");
+  if (!is_float_dtype(ainfo.dtype) || ainfo.shape.size() != 3 || ainfo.shape[0] != model::audio_in ||
+      ainfo.shape[1] != model::audio_streams || ainfo.shape[2] <= 0)
+    throw engine::ValidationError("prefix-latent: audio tensor shape or dtype mismatch", "prefix-latent");
+  const int src_a = int(ainfo.shape[2]);
+  const int audio_count = int(std::llround(double(opts.prefix.frames) * 40.0 / 24.0));
+  if (audio_count < 1 || audio_count >= req.audio_t || src_a < audio_count)
+    throw engine::ValidationError("prefix-latent: invalid audio context length", "prefix-latent");
+  const std::vector<float> src_a_data = read_as<float>(st, "audio");
+  if (!std::ranges::all_of(src_a_data, [](float x) { return std::isfinite(x); }))
+    throw engine::ValidationError("prefix-latent: non-finite audio tensor", "prefix-latent");
+
+  const std::size_t hw = std::size_t(req.video_h) * std::size_t(req.video_w);
+  const std::size_t v_floats = std::size_t(model::latent_channels) * std::size_t(req.video_t) * hw;
+  req.clean_video.assign(v_floats, 0.f);
+  req.mask_video.assign(v_floats, 1.f);
+  req.prefix = {count, opts.prefix.strength, opts.prefix.protect, {}};
+
+  const int v_start = src_t - count;
+  for (int c = 0; c < model::latent_channels; ++c) {
+    const std::size_t src_off = (std::size_t(c) * std::size_t(src_t) + std::size_t(v_start)) * hw;
+    const std::size_t dst_off = std::size_t(c) * std::size_t(req.video_t) * hw;
+    std::copy_n(src_v.data() + src_off, std::size_t(count) * hw, req.clean_video.data() + dst_off);
+  }
+
+  if (opts.prefix.protect && !opts.prefix.anchor.empty()) {
+    const Safetensors ast(opts.prefix.anchor);
+    check_tela_av_latent(ast, "prefix-anchor");
+    if (!ast.has("video")) throw engine::ValidationError("prefix-anchor: missing 'video' tensor", "prefix-anchor");
+    const TensorView& avinfo = ast.at("video");
+    if (!is_float_dtype(avinfo.dtype) || avinfo.shape.size() != 4 || avinfo.shape[0] != model::latent_channels ||
+        avinfo.shape[1] < 1 || avinfo.shape[2] != req.video_h || avinfo.shape[3] != req.video_w)
+      throw engine::ValidationError("prefix-anchor: video tensor shape or dtype mismatch", "prefix-anchor");
+    const int anchor_t = int(avinfo.shape[1]);
+    const std::vector<float> anchor_v = read_as<float>(ast, "video");
+    if (!std::ranges::all_of(anchor_v, [](float x) { return std::isfinite(x); }))
+      throw engine::ValidationError("prefix-anchor: non-finite video tensor", "prefix-anchor");
+    req.prefix.original_first.resize(std::size_t(model::latent_channels) * hw);
+    for (int c = 0; c < model::latent_channels; ++c) {
+      const float* src0 = anchor_v.data() + std::size_t(c) * std::size_t(anchor_t) * hw;
+      std::copy_n(src0, hw, req.prefix.original_first.data() + std::size_t(c) * hw);
+      std::copy_n(src0, hw, req.clean_video.data() + std::size_t(c) * std::size_t(req.video_t) * hw);
+    }
+  }
+
+  const auto levels = req.prefix.levels(req.sigmas.empty() ? 1.f : req.sigmas.front(), req.sigmas);
+  for (int t = 0; t < count; ++t) {
+    float weight = 0.f;
+    if (opts.prefix.protect) {
+      if (t > 0 || req.prefix.original_first.empty()) {
+        const float raw = opts.prefix.strength * (1.f - float(t) / float(count - 1));
+        weight = std::ceil(raw * 256.f) / 256.f;
+      }
+    } else {
+      weight = levels.value[std::max(0, t + 5 - count)];
+    }
+    for (int c = 0; c < model::latent_channels; ++c) {
+      const std::size_t dst_off = (std::size_t(c) * std::size_t(req.video_t) + std::size_t(t)) * hw;
+      std::fill_n(req.mask_video.data() + dst_off, hw, weight);
+    }
+  }
+
+  const std::size_t a_channels = std::size_t(model::audio_in) * std::size_t(model::audio_streams);
+  const std::size_t a_floats = a_channels * std::size_t(req.audio_t);
+  req.clean_audio.assign(a_floats, 0.f);
+  req.mask_audio.assign(a_floats, 1.f);
+  const int a_start = src_a - audio_count;
+  const int release = std::min(8, audio_count);
+  for (std::size_t c = 0; c < a_channels; ++c) {
+    const std::size_t src_off = c * std::size_t(src_a) + std::size_t(a_start);
+    const std::size_t dst_off = c * std::size_t(req.audio_t);
+    for (int t = 0; t < audio_count; ++t) req.clean_audio[dst_off + std::size_t(t)] = src_a_data[src_off + std::size_t(t)] * req.audio_scale;
+    std::fill_n(req.mask_audio.data() + dst_off, std::size_t(audio_count), 0.f);
+    for (int k = 0; k < release; ++k) {
+      const float fade = 0.5f - 0.5f * std::cos(float(k + 1) * std::numbers::pi_v<float> / float(release));
+      req.mask_audio[dst_off + std::size_t(audio_count - release + k)] = fade;
+    }
+  }
 }
 
 void check_canvas_options(const model::Options& opts) {

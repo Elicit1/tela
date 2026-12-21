@@ -25,6 +25,14 @@ void require(bool is_ok, const std::string& message) {
   if (!is_ok) throw std::invalid_argument("embed: " + message);
 }
 
+__global__ void update_prefix_kernel(float* __restrict__ mask, int frames, std::size_t hw, PrefixLevels levels) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= hw) return;
+  const int row = int(blockIdx.y);
+  const int index = max(0, row + 5 - int(gridDim.y));
+  mask[(std::size_t(blockIdx.z) * frames + row) * hw + i] = levels.value[index];
+}
+
 __global__ void patchify_kernel(const float* latent, int t, int h, int w, float* rows) {
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= std::size_t(t) * (h / 2) * (w / 2) * video_in) return;
@@ -263,6 +271,12 @@ __global__ void blend_pdd_kernel(const T* bank, std::size_t stride, int start, P
   else out[i] = acc;
 }
 
+}
+
+void update_prefix(float* mask, int frames, std::size_t hw, int count, PrefixLevels levels, cudaStream_t stream) {
+  const dim3 grid(blocks_for(hw, k_block), count, latent_channels);
+  update_prefix_kernel<<<grid, k_block, 0, stream>>>(mask, frames, hw, levels);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void patchify(const float* latent, int t, int h, int w, float* rows, cudaStream_t stream) {

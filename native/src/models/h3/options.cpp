@@ -413,10 +413,32 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.stop_after_step = parse_nonneg_int(key, value);
   } else if (key == "stop-preview") {
     options.stop_preview = toggle(key, value);
-  } else if (key == "save-request") {
-    set_opt_path(options.save_request, key, value);
-    if (!options.save_request.empty() &&
-        ascii_lower(parse::utf8_from_path(options.save_request.extension())) != ".safetensors")
+  } else if (key == "guide-chroma") {
+    const auto parts = split(value, ':');
+    if (parts.size() != 3) fail(key, value, "expected strength:seam-strength:taper-frames");
+    const float strength = number<float>(key, value, parts[0]);
+    const float seam = number<float>(key, value, parts[1]);
+    if (!(0.f <= seam && seam <= strength && strength <= 1.f))
+      fail(key, value, "requires 0 <= seam-strength <= strength <= 1");
+    options.guide_chroma = {strength, seam, positive<int>(key, value, parts[2])};
+  } else if (key == "prefix-mask") {
+    const auto parts = split(value, ':');
+    if (parts.size() != 3 || (parts[0] != "redraw" && parts[0] != "protected"))
+      fail(key, value, "expected redraw:<frames>:<strength> or protected:<frames>:<strength>");
+    const int frames = positive<int>(key, value, parts[1]);
+    const float strength = number<float>(key, value, parts[2]);
+    if (frames < 5 || (frames - 5) % 17 || !(strength >= 0.f && strength <= 1.f))
+      fail(key, value, "expected 5+17k frames and strength in [0,1]");
+    options.prefix.frames = frames;
+    options.prefix.strength = strength;
+    options.prefix.protect = parts[0] == "protected";
+  } else if (key == "save-request" || key == "save-base-latent" ||
+             key == "prefix-latent" || key == "prefix-anchor") {
+    auto& path = key == "save-request" ? options.save_request :
+                 key == "save-base-latent" ? options.save_base_latent :
+                 key == "prefix-latent" ? options.prefix.latent : options.prefix.anchor;
+    set_opt_path(path, key, value);
+    if (!path.empty() && ascii_lower(parse::utf8_from_path(path.extension())) != ".safetensors")
       fail(key, value, "must end in .safetensors");
   } else if (key == "resume-step") {
     options.pack.resume_step = parse_nonneg_int(key, value);
@@ -655,6 +677,11 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"stop-after-step", K::integer, H::deny, R::latent_only},
       {"stop-preview", K::flag, H::deny, R::latent_only},
       {"save-request", K::host_path, H::deny},
+      {"save-base-latent", K::host_path, H::deny},
+      {"prefix-latent", K::media_input, H::upload_only},
+      {"prefix-anchor", K::media_input, H::upload_only},
+      {"prefix-mask", K::text, H::allow},
+      {"guide-chroma", K::text, H::allow},
       {"resume-step", K::integer, H::allow},
       {"plato-key", K::model_asset, H::deny, R::none, "plato_keys"},
       {"window-frames", K::integer, H::allow},
@@ -1071,6 +1098,25 @@ void check_spectral(const Options& options) {
 
 namespace {
 
+void check_continuation(const Options& opts) {
+  if (opts.guide_chroma.taper && opts.guide_clips.size() != 1)
+    throw engine::ValidationError("--guide-chroma requires one --extend clip", "guide-chroma");
+  const auto& p = opts.prefix;
+  if (p.latent.empty() != (p.frames == 0))
+    throw engine::ValidationError("--prefix-latent and --prefix-mask must be used together", "prefix-mask");
+  if (!p.anchor.empty() && !p.protect)
+    throw engine::ValidationError("--prefix-anchor requires a protected prefix", "prefix-anchor");
+  if (p.latent.empty()) return;
+  if (opts.pack.audio_mode != engine::AudioMode::generate)
+    throw engine::ValidationError("--prefix-latent requires --audio generate", "audio");
+  if (opts.window_frames > 0 || opts.spectral.active() || !opts.guide_clips.empty() ||
+      !opts.first_frame.empty() || !opts.canvas.empty() || !opts.dub.empty() || opts.pack.is_remake ||
+      opts.pack.is_facefix || opts.pack.resume_step || opts.stop_after_step || !opts.dwd_adapter.empty() ||
+      !opts.save_request.empty() || !opts.mask.empty() || opts.pack.diff_diffusion == engine::DiffDiffusion::on)
+    throw engine::ValidationError("--prefix-latent conflicts with windows, spectral, extend, first-frame, "
+                                  "edit, resume, early stop, DWD or save-request", "prefix-latent");
+}
+
 void check_early_stop(const Options& options) {
   if (options.stop_after_step > 0) {
     if (!options.dwd_adapter.empty())
@@ -1129,6 +1175,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
   if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
   opts.is_oneshot = common.is_oneshot;
   check_early_stop(opts);
+  check_continuation(opts);
   check_spectral(opts);
   return opts;
 }
@@ -1138,6 +1185,7 @@ Options parse(std::span<const std::string_view> pairs, Options options) {
   for (const std::string_view pair : pairs) apply_h3_pair(options, pair, state);
   engine::dedupe_loras(options.loras, options.auto_preset_lora_count, false);
   check_early_stop(options);
+  check_continuation(options);
   return options;
 }
 

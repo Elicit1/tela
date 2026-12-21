@@ -4,6 +4,7 @@
 #include "models/h3/dit_sampler.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <span>
@@ -50,6 +51,9 @@ struct WindowSchedule {
   int seq_steps = 0;
   int carry_tokens = 0;
 };
+
+void apply_guide_chroma(std::span<std::uint8_t> rgb, int frames, std::uint64_t seed, float strength, float seam,
+                        int taper);
 
 int snap_window_tokens(int frames);
 int snap_carry_tokens(int frames);

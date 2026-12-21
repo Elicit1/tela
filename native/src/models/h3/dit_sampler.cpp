@@ -76,6 +76,9 @@ void init_text_tables(Model& model, int n_text, cudaStream_t stream) {
 
 void mask_input_at(const Request& request, const Latents& latents, const EvalPoint& eval, const float* x, float* x_in,
                    cudaStream_t stream) {
+  if (request.prefix.dynamic())
+    embed::update_prefix(latents.mask, request.video_t, std::size_t(request.video_h) * request.video_w,
+                         request.prefix.count, request.prefix.levels(std::max(eval.sigma, 1e-6f), request.sigmas), stream);
   float audio_factor = 1.f;
   if (latents.mask != nullptr && request.audio_scale != 1.f) {
     const float sigma_v = std::max(eval.sigma, 1e-6f);
@@ -1489,6 +1492,10 @@ bool has_heterogeneous_va_mask(const Request& request) noexcept {
 
 plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention, bool log_disable) {
   plan::Settings out = attention;
+  if (request.prefix.dynamic() && out.step_cache != plan::StepCache::off) {
+    out.step_cache = plan::StepCache::off;
+    if (log_disable) perf::state().note("step_cache_off", "dynamic_prefix");
+  }
   if (out.step_cache == plan::StepCache::liteca) {
     const int steps = request.sigmas.size() >= 2 ? int(request.sigmas.size()) - 1 : 0;
     const char* reason = nullptr;
@@ -1651,6 +1658,15 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
     d2h_guard.dismiss();
   }
 
+  if (request.prefix.protect) {
+    const std::size_t hw = std::size_t(request.video_h) * request.video_w;
+    for (int c = 0; c < latent_channels; ++c) {
+      const auto offset = std::size_t(c) * request.video_t * hw;
+      std::copy_n(request.clean_video.data() + offset, request.prefix.count * hw, result.video.data() + offset);
+      if (!request.prefix.original_first.empty())
+        std::copy_n(request.prefix.original_first.data() + c * hw, hw, result.video.data() + offset);
+    }
+  }
   if (has_dwd && dwd_capture.video_h != nullptr)
     run_dwd_head(model, request, dwd_capture, cfg, result, stream);
   return result;

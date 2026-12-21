@@ -762,6 +762,8 @@ class H3Pipeline final : public engine::Pipeline {
       std::optional<engine::ScopedProgressBand> s1_band;
       if (has_two_passes) s1_band.emplace(progress_tracker_, two_stage_bands[0]);
       dit_result = run_dit(s, in, stream, out);
+      if (!options_.save_base_latent.empty())
+        models::h3::write_base_latent(options_.save_base_latent, s.request, dit_result);
     }
     if (s.two_stage.active) {
       const bool run_stage2 =

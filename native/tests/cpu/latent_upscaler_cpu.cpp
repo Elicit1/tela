@@ -1632,6 +1632,96 @@ void test_selflift_spatial_tiling_and_standalone_refine() {
   }
 }
 
+void test_continuation_chroma_prefix_and_latent_roundtrip() {
+  {
+    std::vector<std::uint8_t> flat(22 * 4 * 4 * 3, 128);
+    const auto orig = flat;
+    engine::apply_guide_chroma(flat, 22, 42, 0.f, 0.f, 3);
+    require(flat == orig, "guide_chroma zero strength is exact identity");
+    auto a = orig, b = orig;
+    engine::apply_guide_chroma(a, 22, 99, 0.45f, 0.1f, 3);
+    engine::apply_guide_chroma(b, 22, 99, 0.45f, 0.1f, 3);
+    require(a == b, "guide_chroma is deterministic for same seed");
+    double early = 0.0, seam = 0.0;
+    const std::size_t px = 4 * 4 * 3;
+    for (std::size_t i = 0; i < px; ++i) {
+      early += std::abs(int(a[i]) - 128);
+      seam += std::abs(int(a[21 * px + i]) - 128);
+    }
+    require(seam < early, "guide_chroma tapers noise toward seam");
+  }
+  {
+    model::PrefixMask p{7, 0.2f, false, {}};
+    const std::vector<float> sigmas = {1.f, 0.5f, 0.f};
+    const auto lv = p.levels(1.f, sigmas);
+    require(std::abs(lv.value[0] - 0.5f) < 1e-3f && std::abs(lv.value[4] - 0.2f) < 1e-3f,
+            "PrefixMask::levels matches policy taper and floor");
+  }
+  {
+    TempDir dir("lu_av_prefix");
+    const fs::path lat_path = dir.dir / "seg0.safetensors";
+    model::Request save_req{};
+    save_req.video_t = 12;
+    save_req.video_h = 4;
+    save_req.video_w = 4;
+    save_req.audio_t = 60;
+    save_req.audio_scale = 2.0f;
+    model::Result res{};
+    res.video.assign(std::size_t(model::latent_channels) * 12 * 4 * 4, 3.0f);
+    res.audio.assign(std::size_t(model::audio_in) * model::audio_streams * 60, 4.0f);
+    models::h3::write_base_latent(lat_path, save_req, res);
+
+    model::Options opts{};
+    opts.prefix.latent = lat_path;
+    opts.prefix.frames = 22;
+    opts.prefix.strength = 0.1f;
+    opts.prefix.protect = false;
+    model::Request next_req{};
+    next_req.video_t = 12;
+    next_req.video_h = 4;
+    next_req.video_w = 4;
+    next_req.audio_t = 60;
+    next_req.audio_scale = 2.0f;
+    next_req.sigmas = {1.f, 0.5f, 0.f};
+    models::h3::apply_latent_prefix(opts, next_req);
+    require(next_req.prefix.count == 7 && !next_req.prefix.protect, "apply_latent_prefix sets redraw prefix count");
+    require(std::abs(next_req.clean_video[0] - 3.0f) < 1e-5f, "apply_latent_prefix copies video tail");
+    require(std::abs(next_req.clean_audio[0] - 4.0f) < 1e-5f, "apply_latent_prefix rescales audio back to request scale");
+    require(next_req.mask_audio[0] == 0.f && next_req.mask_audio[36] > 0.99f && next_req.mask_audio[37] == 1.f,
+            "apply_latent_prefix releases audio mask with cosine taper");
+
+    const fs::path anc_path = dir.dir / "anchor.safetensors";
+    model::Result anc{};
+    anc.video.assign(std::size_t(model::latent_channels) * 12 * 4 * 4, 9.0f);
+    anc.audio = res.audio;
+    models::h3::write_base_latent(anc_path, save_req, anc);
+    opts.prefix.protect = true;
+    opts.prefix.anchor = anc_path;
+    models::h3::apply_latent_prefix(opts, next_req);
+    require(next_req.prefix.protect && !next_req.prefix.original_first.empty(),
+            "apply_latent_prefix loads protected first anchor");
+    require(std::abs(next_req.clean_video[0] - 9.0f) < 1e-5f && next_req.mask_video[0] == 0.f,
+            "protected first anchor locks frame 0 to clean anchor");
+
+    opts.prefix.frames = 5;
+    next_req.video_t = 10;
+    require(!error_of([&] { models::h3::apply_latent_prefix(opts, next_req); }).empty(),
+            "apply_latent_prefix rejects unaligned tail phase");
+  }
+  {
+    auto check_err = [](std::initializer_list<std::string_view> pairs, const char* label) {
+      const std::vector<std::string_view> v(pairs);
+      const engine::Options common = engine::parse(v);
+      require(!error_of([&] { (void)model::parse(common); }).empty(), label);
+    };
+    check_err({"guide-chroma=0.2:0.4:3", "extend=a.mp4:22"}, "guide-chroma rejects seam > strength");
+    check_err({"guide-chroma=0.4:0.1:3"}, "guide-chroma requires --extend");
+    check_err({"prefix-mask=redraw:22:0.1"}, "prefix-mask requires --prefix-latent");
+    check_err({"prefix-latent=a.safetensors", "prefix-mask=redraw:22:0.1", "prefix-anchor=b.safetensors"},
+              "prefix-anchor requires protected mode");
+  }
+}
+
 }
 
 int main() {
@@ -1647,5 +1737,6 @@ int main() {
   test_unified_refine_modifiers_same_size_and_sampler();
   test_weighted_multistage_progress_bands_and_scope_guard();
   test_selflift_spatial_tiling_and_standalone_refine();
+  test_continuation_chroma_prefix_and_latent_roundtrip();
   return 0;
 }

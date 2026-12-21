@@ -121,6 +121,7 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
 
 bool is_latent_canvas_path(const std::filesystem::path& path);
 void check_canvas_options(const model::Options& opts);
+void apply_latent_prefix(const model::Options& opts, model::Request& req);
 void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack, tela_inputs& eff, CanvasState& canvas,
                     engine::inpaint::CanvasMedia& cm);
 void encode_canvas(const model::Options& opts, model::Model& model, engine::Codecs& codecs, const engine::Geometry& g,
@@ -185,6 +186,7 @@ void apply_split_audio_carry(model::LatentUpscaleMode mode, engine::AudioMode au
                              model::Request& stage2_req, engine::AudioWindow audio_window = {}) noexcept;
 void resolve_latent_upscaler_mode(model::LatentUpscalerSpec& spec, bool has_spatial_residual,
                                   bool emit_log = false);
+void write_base_latent(const std::filesystem::path& path, const model::Request& request, const model::Result& result);
 void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common);
 TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head);
 std::vector<engine::ProgressBand> planned_two_stage_bands(const TwoStagePlan& plan, int stage1_windows = 1);
