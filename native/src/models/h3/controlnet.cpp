@@ -340,6 +340,11 @@ void apply_residency(Model& model, const ResidencyPlan& plan, cudaStream_t strea
   }
 }
 
+template <class T>
+T* shift_ptr(T* ptr, std::intptr_t delta) noexcept {
+  return ptr ? reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(ptr) + delta) : nullptr;
+}
+
 ControlBlock rebase_control_block(const ControlBlock& src, std::uintptr_t old_base, std::uintptr_t new_base) {
   ControlBlock dst = src;
   dst.base = rebase_block(src.base, old_base, new_base);
