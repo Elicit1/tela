@@ -32,6 +32,8 @@ struct BlockConfig {
   int channels = 0;
   int resconv_count = 0;
   int scale = 1;
+
+  bool operator==(const BlockConfig&) const = default;
 };
 
 struct Config {
