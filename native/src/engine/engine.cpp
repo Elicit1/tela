@@ -887,7 +887,8 @@ void render_stream(tela_engine& e, const tela_inputs& in, const RenderIO& io, te
     {
       perf::RunScope perf_stage;
       if (xfer.spilled_frames.bytes > 0) {
-        perf::state().note(std::string(tag) + "_stage_spilled",
+        const std::string spill_tag = std::string(tag) + "_stage_spilled";
+        perf::state().note(spill_tag.c_str(),
                            "StageTransfer frames spilled to disk to stay under host RAM cap");
       }
 
