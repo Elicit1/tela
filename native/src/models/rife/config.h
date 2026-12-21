@@ -4,6 +4,7 @@
 #include "engine/pipeline.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <numeric>
 #include <optional>
@@ -22,6 +23,7 @@ inline constexpr int k_lastconv_out_channels = 52;
 inline constexpr int k_tmp_channels = 13;
 inline constexpr int k_head_mid_channels = 16;
 inline constexpr int k_head_out_channels = 4;
+inline constexpr std::size_t k_min_vram_bytes = static_cast<std::size_t>(1536) << 20;
 
 enum class MaskMode : std::uint8_t { replace, accum };
 

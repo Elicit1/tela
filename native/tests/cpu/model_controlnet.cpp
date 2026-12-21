@@ -292,6 +292,10 @@ void test_skip_rows() {
     require(!receives_skip(kind), "audio rows never receive the control skip");
   for (const Kind kind : {Kind::text, Kind::cond, Kind::ref_img, Kind::video})
     require(receives_skip(kind), "text, reference and video rows receive the control skip");
+  const std::size_t one = model::controlnet::buffer_bytes(16, 32, 1);
+  require(model::controlnet::buffer_bytes(16, 32, 2) == 2 * one &&
+              model::controlnet::buffer_bytes(16, 32, 3) == 3 * one,
+          "control buffer bytes scale linearly with track count");
 }
 
 }  // namespace

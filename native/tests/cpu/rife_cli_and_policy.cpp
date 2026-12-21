@@ -94,6 +94,8 @@ void test_geometry_and_rational_fps() {
   require(n2 == 120 && d2 == 1, "30 x4 -> 120/1");
   const auto [n3, d3] = models::rife::scale_rational_fps(24, 2, 2);
   require(n3 == 24 && d3 == 1, "gcd reduced");
+  require(models::rife::k_min_vram_bytes >= (static_cast<std::size_t>(1536) << 20),
+          "rife min_vram_bytes covers 1080p ensemble scratch");
 }
 
 void test_http_security_and_auto_preset_suppression() {

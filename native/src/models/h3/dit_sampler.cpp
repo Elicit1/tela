@@ -1560,23 +1560,35 @@ void step_sampler(const Request& request, const Latents& latents, int step, cons
 
 FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, int max_sparse_rows,
                          std::size_t floats, int steps, const plan::Settings& attention, bool has_cfg, bool has_dwd,
-                         bool has_control, std::size_t guidance_bytes) {
+                         bool has_control, std::size_t guidance_bytes, std::size_t control_count) {
+  const std::size_t eff_controls = has_control ? std::max<std::size_t>(1, control_count) : 0;
   const DitShape shape{.rows = rows, .text = std::max(1, text), .ref_rows = ref_rows,
                        .max_sparse_rows = max_sparse_rows, .steps = std::max(1, steps),
                        .timesteps = 4, .hist = 1, .floats = floats, .video_floats = floats, .has_mask = true};
   const int m_va = std::max(0, rows - shape.text - std::max(0, ref_rows));
-  const DitPlanChoice c = pick_dit_plan(
-      model, shape, nullptr, attention, m_va, has_cfg, false, [&](const plan::Settings& ma) {
-        std::size_t extra = has_dwd ? std::size_t(rows) * hidden * sizeof(__nv_bfloat16) : 0;
-        if (has_cfg)
-          extra += floats * sizeof(float) + std::size_t(shape.text) * hidden * sizeof(__nv_bfloat16) +
-                   std::size_t(rows) * 3 * rope_freqs * 4 * sizeof(__nv_bfloat16);
-        if (ma.reuse_blocks > 0 || ma.step_cache == plan::StepCache::reuse)
-          extra += std::size_t(rows) * heads * head_dim * sizeof(__nv_bfloat16);
-        if (has_control) extra += controlnet::buffer_bytes(rows, floats);
-        return extra + guidance_bytes;
-      });
-  return {c.plan.picked.index >= 0, c.plan.picked.peak_bytes + vram::k_ctx_overhead_bytes};
+  auto extra_fn = [&](const plan::Settings& ma) {
+    std::size_t extra = has_dwd ? std::size_t(rows) * hidden * sizeof(__nv_bfloat16) : 0;
+    if (has_cfg)
+      extra += floats * sizeof(float) + std::size_t(shape.text) * hidden * sizeof(__nv_bfloat16) +
+               std::size_t(rows) * 3 * rope_freqs * 4 * sizeof(__nv_bfloat16);
+    if (ma.reuse_blocks > 0 || ma.step_cache == plan::StepCache::reuse)
+      extra += std::size_t(rows) * heads * head_dim * sizeof(__nv_bfloat16);
+    if (has_control) extra += controlnet::buffer_bytes(rows, floats, eff_controls);
+    return extra + guidance_bytes;
+  };
+  DitPlanChoice c = pick_dit_plan(model, shape, nullptr, attention, m_va, has_cfg, false, extra_fn);
+  std::size_t ctrl_peak = has_control ? controlnet::used_bytes(model) : 0;
+  if (has_control && controlnet::has_streamable_blocks(model) &&
+      (c.plan.picked.index < 0 || (c.plan.has_blocks && c.plan.picked.resident_blocks < block_count))) {
+    const std::size_t min_ctrl = controlnet::non_block_bytes(model) + controlnet::ring_slot_bytes(model);
+    DitPlanChoice c2 = pick_dit_plan(model, shape, nullptr, attention, m_va, has_cfg, false, extra_fn, min_ctrl);
+    if (c2.plan.picked.index >= 0 &&
+        (c.plan.picked.index < 0 || c2.plan.picked.resident_blocks > c.plan.picked.resident_blocks)) {
+      c = std::move(c2);
+      ctrl_peak = min_ctrl;
+    }
+  }
+  return {c.plan.picked.index >= 0, c.plan.picked.peak_bytes + ctrl_peak + vram::k_ctx_overhead_bytes};
 }
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,

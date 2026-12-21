@@ -617,7 +617,12 @@ void check_inputs(const tela_inputs& in) {
 engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
                                    std::span<const engine::RefModBlock> refmods, const plan::Settings& attn, int steps,
                                    float cfg_scale, bool has_dwd) {
+  const bool has_control = !opts.controlnet.path.empty();
+  const std::size_t control_count =
+      has_control ? std::max<std::size_t>(1, engine::resolve_control_inputs(opts).size()) : 0;
   std::size_t deferred_dit_bytes = 0;
+  std::size_t deferred_full_cn = 0;
+  std::size_t deferred_stream_cn = 0;
   if (model.heap.used() == 0) {
     const std::size_t ring_est =
         model.profile.precision.weights == linear::Format::bf16
@@ -625,8 +630,12 @@ engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Mode
             : (model.profile.precision.weights == linear::Format::int8 ? (std::size_t(900) << 20)
                                                                        : (std::size_t(512) << 20));
     deferred_dit_bytes = (std::size_t(1800) << 20) + ring_est;
-    if (!opts.controlnet.path.empty())
-      deferred_dit_bytes += model::controlnet::estimate_bytes(opts.controlnet.path, model.profile.precision.weights);
+    if (has_control) {
+      deferred_full_cn = model::controlnet::estimate_bytes(opts.controlnet.path, model.profile.precision.weights);
+      deferred_stream_cn = model.profile.precision.weights == linear::Format::bf16
+                               ? (std::size_t(1024) << 20)
+                               : (std::size_t(512) << 20);
+    }
   }
   return engine::plan_windows(
       g.video_t, g.audio_t, g.total_ref_audio_t(), opts.window_frames, opts.window_overlap,
@@ -634,11 +643,18 @@ engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Mode
         const engine::WindowTokenEstimate est =
             engine::estimate_window_tokens(g, refmods, win_t, opts.guide_clips);
         if (!engine::window_tokens_fit_int(est, 1024)) return {false, 0};
-        const model::FitEstimate fe = model::estimate_fit(
+        const std::size_t guidance_b =
+            model::guidance::workspace_bytes(opts.pack.guidance, est.latent_floats, cfg_scale > 1.0f);
+        model::FitEstimate fe = model::estimate_fit(
             model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
-            est.latent_floats, steps, attn, cfg_scale > 1.0f, has_dwd, !opts.controlnet.path.empty(),
-            model::guidance::workspace_bytes(opts.pack.guidance, est.latent_floats, cfg_scale > 1.0f) +
-                deferred_dit_bytes);
+            est.latent_floats, steps, attn, cfg_scale > 1.0f, has_dwd, has_control,
+            guidance_b + deferred_dit_bytes + deferred_full_cn, control_count);
+        if (!fe.fits && deferred_stream_cn > 0) {
+          fe = model::estimate_fit(
+              model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
+              est.latent_floats, steps, attn, cfg_scale > 1.0f, has_dwd, has_control,
+              guidance_b + deferred_dit_bytes + deferred_stream_cn, control_count);
+        }
         return {fe.fits, fe.peak_bytes};
       });
 }

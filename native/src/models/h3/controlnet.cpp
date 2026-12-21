@@ -179,7 +179,8 @@ std::size_t estimate_bytes(const std::filesystem::path& path, linear::Format for
       round_up(linear::weight_bytes(linear::Format::bf16, hidden, hidden), std::size_t(256)) +
       round_up(std::size_t(hidden) * video_in * sizeof(bf16), std::size_t(256)) +
       2 * round_up(std::size_t(hidden) * sizeof(float), std::size_t(256));
-  return std::size_t(header.blocks) * per_block + shared;
+  const std::size_t align_pad = std::size_t(header.blocks + 1) * (std::size_t(2) << 20);
+  return std::size_t(header.blocks) * per_block + shared + align_pad;
 }
 
 bool needs_conversion(const std::filesystem::path& path, linear::Format format) {
@@ -209,6 +210,7 @@ std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Form
   l.root = "";
   net->proj_in = load_proj_in(l, net->header.in_channels);
   net->proj_in_bias = detail::upload<float>(l, std::string(k_root) + "proj_in.bias", {hidden});
+  net->heap.align_granularity();
   net->non_block_bytes = net->heap.used();
 
   l.root = k_root;
@@ -220,7 +222,8 @@ std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Form
   net->block_offset.reserve(std::size_t(net->header.blocks));
   net->block_bytes.reserve(std::size_t(net->header.blocks));
   for (int n = 0; n < net->header.blocks; ++n) {
-    const std::size_t off = round_up(net->heap.used(), std::size_t(256));
+    net->heap.align_granularity();
+    const std::size_t off = net->heap.used();
     net->blocks.push_back(load_block(l, format, n, net->header.injection_layers[std::size_t(n)]));
     const std::size_t len = net->heap.used() - off;
     net->block_offset.push_back(off);
@@ -228,6 +231,7 @@ std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Form
     net->max_block_bytes = std::max(net->max_block_bytes, len);
     net->block_at_layer[std::size_t(net->blocks.back().inject_layer)] = n;
   }
+  net->heap.align_granularity();
   net->resident_blocks = net->header.blocks;
   gpu::sync_setup(stream);
   log("controlnet", std::format("loaded {} blocks={} in_channels={} post_norm={} format={} vram_mib={:.0f}",

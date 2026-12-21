@@ -50,7 +50,7 @@ class RifePipeline final : public engine::Pipeline {
     ms.supports_image = false;
     ms.supports_streaming_source = true;
     ms.supports_streaming_sink = true;
-    ms.min_vram_bytes = static_cast<std::size_t>(512) << 20;
+    ms.min_vram_bytes = k_min_vram_bytes;
     return ms;
   }
 

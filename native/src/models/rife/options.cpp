@@ -149,7 +149,7 @@ std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st) {
   spec.supports_image = false;
   spec.supports_streaming_source = true;
   spec.supports_streaming_sink = true;
-  spec.min_vram_bytes = static_cast<std::size_t>(512) << 20;
+  spec.min_vram_bytes = k_min_vram_bytes;
   return spec;
 }
 

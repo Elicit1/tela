@@ -121,25 +121,40 @@ int main() {
     const model::Result base_res = model::render(model, req, attention, stream);
     check_finite_and_parity("base", base_res.video, base_res.video, base_resident);
 
+    const std::size_t cn_gran = model.controlnet->heap.granularity();
+    check::require(cn_gran > 0 && model.controlnet->non_block_bytes % cn_gran == 0,
+                   "controlnet non_block_bytes must align to VMM granularity");
+    for (int i = 0; i < model.controlnet->header.blocks; ++i)
+      check::require(model.controlnet->block_offset[std::size_t(i)] % cn_gran == 0,
+                     "controlnet block_offset must align to VMM granularity");
+
     const std::size_t budget_16gb = std::size_t(13824) << 20;
     model.vram_budget = budget_16gb;
     model::prepare(model, req, attention, 0, stream);
     const int res_16gb = model.resident_blocks;
-    check::require(res_16gb < model::block_count && model.buffers.stream_ring != nullptr,
-                   "13.5 GiB budget must stream DiT blocks with active stream_ring");
-    check::require(res_16gb < base_resident, "13.5 GiB budget must stream more blocks than full VRAM");
+    const int cn_res_16gb = model.controlnet->resident_blocks;
+    const bool any_streamed_16gb =
+        (res_16gb < model::block_count && model.buffers.stream_ring != nullptr) ||
+        (cn_res_16gb < model.controlnet->header.blocks && model.buffers.control_ring != nullptr);
+    check::require(any_streamed_16gb, "13.5 GiB budget must stream DiT or ControlNet blocks");
     const model::Result streamed_16gb = model::render(model, req, attention, stream);
     check_finite_and_parity("stream_13.5gb", base_res.video, streamed_16gb.video, res_16gb);
 
     const std::size_t budget_tight =
-        model.controlnet->heap.used() + model.weights.non_block_bytes + (std::size_t(2) << 30);
+        model.controlnet->non_block_bytes + model::controlnet::ring_slot_bytes(model) +
+        model.weights.non_block_bytes + (std::size_t(2) << 30);
     model.vram_budget = budget_tight;
     model::prepare(model, req, attention, 0, stream);
     const int res_tight = model.resident_blocks;
-    check::require(res_tight < res_16gb && model.buffers.stream_ring != nullptr,
-                   "tight budget must exercise deeper streaming residency");
+    const int cn_res_tight = model.controlnet->resident_blocks;
+    check::require(cn_res_tight < model.controlnet->header.blocks && model.buffers.control_ring != nullptr,
+                   "tight budget must exercise ControlNet RAM streaming through control_ring");
+    check::require(res_tight < model::block_count && model.buffers.stream_ring != nullptr,
+                   "tight budget must exercise DiT streaming residency");
     const model::Result streamed_tight = model::render(model, req, attention, stream);
     check_finite_and_parity("stream_tight", base_res.video, streamed_tight.video, res_tight);
+    const model::Result streamed_tight_repeat = model::render(model, req, attention, stream);
+    check_finite_and_parity("stream_tight_repeat", base_res.video, streamed_tight_repeat.video, res_tight);
 
     plan::close(model.plan);
     model.controlnet.reset();
