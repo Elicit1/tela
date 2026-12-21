@@ -762,8 +762,10 @@ class H3Pipeline final : public engine::Pipeline {
       std::optional<engine::ScopedProgressBand> s1_band;
       if (has_two_passes) s1_band.emplace(progress_tracker_, two_stage_bands[0]);
       dit_result = run_dit(s, in, stream, out);
-      if (!options_.save_base_latent.empty())
-        models::h3::write_base_latent(options_.save_base_latent, s.request, dit_result);
+      if (!options_.save_base_latent.empty()) {
+        const model::Request& base_req = s.wplan.is_windowed() ? s.wpacked.base_request : s.request;
+        models::h3::write_base_latent(options_.save_base_latent, base_req, dit_result);
+      }
     }
     if (s.two_stage.active) {
       const bool run_stage2 =
@@ -791,16 +793,17 @@ class H3Pipeline final : public engine::Pipeline {
     out.width = decoded.width, out.height = decoded.height;
     out.fps = (out.frame_count > 1 || model_.weights.has_audio) ? 24.f : 0.f;
     out.audio = std::move(decoded.audio), out.audio_rate = decoded.audio_rate;
+    const model::Request& out_req = s.wplan.is_windowed() ? s.wpacked.base_request : s.request;
     out.latent = std::move(dit_result.video), out.latent_c = model::latent_channels;
-    out.latent_t = s.request.video_t, out.latent_h = s.request.video_h, out.latent_w = s.request.video_w;
-    if (!dit_result.audio.empty() && s.request.audio_t > 0 && s.eff_pack.audio_mode != engine::AudioMode::none) {
+    out.latent_t = out_req.video_t, out.latent_h = out_req.video_h, out.latent_w = out_req.video_w;
+    if (!dit_result.audio.empty() && out_req.audio_t > 0 && s.eff_pack.audio_mode != engine::AudioMode::none) {
       out.audio_latent = std::move(dit_result.audio);
-      if (s.request.audio_scale != 1.f && s.request.audio_scale != 0.f) {
-        const float inv = 1.f / s.request.audio_scale;
+      if (out_req.audio_scale != 1.f && out_req.audio_scale != 0.f) {
+        const float inv = 1.f / out_req.audio_scale;
         for (float& v : out.audio_latent) v *= inv;
       }
       if (!dit_result.audio_state.empty()) out.audio_state = std::move(dit_result.audio_state);
-      out.audio_latent_shape = {model::audio_in, model::audio_streams, s.request.audio_t, 0};
+      out.audio_latent_shape = {model::audio_in, model::audio_streams, out_req.audio_t, 0};
       out.audio_latent_ndim = 3;
     }
     out.step_ms = std::move(dit_result.step_ms);

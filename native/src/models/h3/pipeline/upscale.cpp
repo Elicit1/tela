@@ -43,6 +43,18 @@ std::vector<float> refvsr_sigma_schedule(float sigma, int steps, float shift) {
 namespace tela::models::h3 {
 namespace {
 
+model::Options stage2_window_options(const model::Options& opts) {
+  model::Options s2_opts = opts;
+  if (opts.latent_upscaler.has_tiling()) {
+    s2_opts.window_frames = 0;
+    s2_opts.window_overlap = 0;
+  } else if (opts.latent_upscaler.has_windows()) {
+    s2_opts.window_frames = opts.latent_upscaler.window_frames;
+    s2_opts.window_overlap = opts.latent_upscaler.window_overlap;
+  }
+  return s2_opts;
+}
+
 int round_to_32(double v) noexcept { return std::max(32, int(std::nearbyint(v / 32.0)) * 32); }
 
 bool has_explicit_knot_list(const model::Options& opts) noexcept {
@@ -306,6 +318,10 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
         (parsed.latent_upscaler.mode == model::LatentUpscaleMode::refine ||
          parsed.latent_upscaler.mode == model::LatentUpscaleMode::refvsr))
       throw engine::ValidationError("save-base-latent: standalone refine skips the base pass", "save-base-latent");
+    if (parsed.latent_upscaler.active() && parsed.latent_upscaler.mode == model::LatentUpscaleMode::split)
+      throw engine::ValidationError(
+          "save-base-latent: split mode stops before full denoising; use :denoise=<d> (refine) or run without split",
+          "save-base-latent");
   }
   const auto& lu = parsed.latent_upscaler;
   if (lu.active() && common.upscaler.has_value())
@@ -336,9 +352,6 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
         "latent-upscaler");
   if (lu.has_tiling() && !parsed.controlnet.empty())
     throw engine::ValidationError("latent-upscaler: :tile=<WxH> cannot be combined with --controlnet", "controlnet");
-  if (lu.has_tiling() && parsed.window_frames > 0)
-    throw engine::ValidationError("latent-upscaler: :tile=<WxH> cannot be combined with --window-frames",
-                                  "window-frames");
   const bool has_knots = has_explicit_knot_list(parsed);
   if (lu.active() && lu.mode == model::LatentUpscaleMode::split) {
     if (parsed.pack.denoise < 1.f - 1e-6f)
@@ -524,8 +537,13 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
   }
   const int steps2 = std::max(1, int(pack2.knots.size()) - 1);
   const plan::Settings attn2 = stage2_attention(opts, s.eff_attn);
-  const engine::WindowPlan wplan2 = plan_h3_windows(opts, model, g2_fit, s.refmod_blocks, attn2, steps2,
+  const model::Options s2_opts = stage2_window_options(opts);
+  const engine::WindowPlan wplan2 = plan_h3_windows(s2_opts, model, g2_fit, s.refmod_blocks, attn2, steps2,
                                                     eff2.cfg_scale, !opts.dwd_adapter.empty());
+  if (opts.latent_upscaler.has_tiling() && wplan2.is_windowed())
+    throw engine::ValidationError(
+        "latent-upscaler: :tile=<WxH> requires Stage 2 to fit temporally without context windows; reduce tile size or clip length",
+        "latent-upscaler");
   s.two_stage.stage2_windows = wplan2.is_windowed() ? int(wplan2.windows.size()) : 1;
   engine::check_render_compat(
       g2, wplan2,
@@ -719,9 +737,10 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
                                 engine::RenderResult& out) {
   if (!s.two_stage.active) return false;
 
-  const int t = s.request.video_t;
-  const int h1 = s.request.video_h;
-  const int w1 = s.request.video_w;
+  const model::Request& s1_req = s.wplan.is_windowed() ? s.wpacked.base_request : s.request;
+  const int t = s1_req.video_t;
+  const int h1 = s1_req.video_h;
+  const int w1 = s1_req.video_w;
   const int h2 = s.two_stage.target_height / 16;
   const int w2 = s.two_stage.target_width / 16;
 
@@ -829,9 +848,9 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
                                     s.eff_pack.audio_window)) {
     audio_vae = std::move(s.canvas.encoded.audio_latent);
     audio_vae_t = s.canvas.encoded.audio_t;
-  } else if (!stage1_res.audio.empty() && s.request.audio_t > 0) {
-    audio_vae = unscale_audio_latent(stage1_res.audio, s.request.audio_scale);
-    audio_vae_t = s.request.audio_t;
+  } else if (!stage1_res.audio.empty() && s1_req.audio_t > 0) {
+    audio_vae = unscale_audio_latent(stage1_res.audio, s1_req.audio_scale);
+    audio_vae_t = s1_req.audio_t;
   }
   const int s1_stop = s.two_stage.stage1_stop_after_step;
   std::vector<std::vector<float>> stage1_step_noise_audio = std::move(s.request.step_noise_audio);
@@ -929,8 +948,13 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
     g_fit.width = std::min(g_fit.width, opts.latent_upscaler.tile_width);
     g_fit.height = std::min(g_fit.height, opts.latent_upscaler.tile_height);
   }
-  s.wplan = plan_h3_windows(opts, model, g_fit, s.refmod_blocks, s.eff_attn, steps2, s.eff.cfg_scale,
+  const model::Options s2_opts = stage2_window_options(opts);
+  s.wplan = plan_h3_windows(s2_opts, model, g_fit, s.refmod_blocks, s.eff_attn, steps2, s.eff.cfg_scale,
                             !opts.dwd_adapter.empty());
+  if (opts.latent_upscaler.has_tiling() && s.wplan.is_windowed())
+    throw engine::ValidationError(
+        "latent-upscaler: :tile=<WxH> requires Stage 2 to fit temporally without context windows; reduce tile size or clip length",
+        "latent-upscaler");
   const std::size_t eff_budget = effective_budget_bytes(model, opts.device, opts.vram_budget_bytes);
   pack_request_from_encoded(opts, model, codecs, enc2, s.stage2_has_guide, s.stage2_is_pcrg,
                             s.stage2_gazes ? &*s.stage2_gazes : nullptr, s.stage2_gaze_ms, eff_budget, stream, s, out);

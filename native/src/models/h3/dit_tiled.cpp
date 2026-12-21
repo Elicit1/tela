@@ -2,6 +2,7 @@
 
 #include "core/log.h"
 #include "models/common/sampler.h"
+#include "models/h3/dit_sampler.h"
 #include "models/h3/layout.h"
 
 #include <algorithm>
@@ -100,20 +101,6 @@ layout::Layout crop_layout(const layout::Layout& full, int full_h, int full_w, i
   return layout::regroup(segs, pos, full.tags);
 }
 
-void apply_mask_input_host(std::span<const float> x, std::span<const float> clean, std::span<const float> mask,
-                           std::span<const float> noise, float sigma, std::vector<float>& out) {
-  out.resize(x.size());
-  if (mask.empty() || clean.empty()) {
-    std::copy(x.begin(), x.end(), out.begin());
-    return;
-  }
-  for (std::size_t i = 0; i < x.size(); ++i) {
-    const float m = std::clamp(mask[i], 0.f, 1.f);
-    const float locked = (1.f - sigma) * clean[i] + sigma * noise[i];
-    out[i] = m * x[i] + (1.f - m) * locked;
-  }
-}
-
 void apply_mask_output_host(std::span<const float> clean, std::span<const float> mask, std::vector<float>& denoised) {
   if (mask.empty() || clean.empty()) return;
   for (std::size_t i = 0; i < denoised.size(); ++i) {
@@ -181,6 +168,13 @@ Request build_tile_request(const Request& full, int y0, int y1, int x0, int x1) 
   req.video = crop_video_latent(full.video, full.video_t, full.video_h, full.video_w, y0, y1, x0, x1);
   req.noise_video = crop_video_latent(full.noise_video, full.video_t, full.video_h, full.video_w, y0, y1, x0, x1);
   req.clean_video = crop_video_latent(full.clean_video, full.video_t, full.video_h, full.video_w, y0, y1, x0, x1);
+  req.mask_audio = full.mask_audio;
+  req.mask_video = crop_video_latent(full.mask_video, full.video_t, full.video_h, full.video_w, y0, y1, x0, x1);
+  req.prefix = full.prefix;
+  if (!full.prefix.original_first.empty())
+    req.prefix.original_first = crop_video_latent(full.prefix.original_first, 1, full.video_h, full.video_w, y0, y1, x0, x1);
+  req.sampler = full.sampler;
+  req.sigmas = full.sigmas;
   req.shift_video = full.shift_video;
   req.shift_audio = full.shift_audio;
   req.cfg_scale = full.cfg_scale;
@@ -200,52 +194,69 @@ Result render_tiled(Model& model, const Request& full, const plan::Settings& att
   if (full.layout_no_kf.rows > 0) throw std::runtime_error("tile: spatial tiling cannot be combined with --keyframe-until");
   const auto ys = tile_regions(full.video_h, full.tile_height_lat, full.tile_overlap_lat);
   const auto xs = tile_regions(full.video_w, full.tile_width_lat, full.tile_overlap_lat);
-  if (ys.size() * xs.size() == 1) return render(model, full, attention, stream);
+  if (ys.size() * xs.size() == 1) {
+    prepare(model, full, attention, 0, stream);
+    return render(model, full, attention, stream);
+  }
+  if (full.guidance.mode == CfgMode::apg && full.guidance.apg_momentum != 0.f)
+    throw std::runtime_error("tile: spatial tiling does not support APG momentum yet");
 
   const int steps = int(full.sigmas.size()) - 1;
+  const std::vector<EvalPoint> evals = eval_schedule(full.sampler, full.sigmas);
+  const int eval_count = int(evals.size());
+  std::vector<float> sigmas_a(full.sigmas.size());
+  for (std::size_t i = 0; i < full.sigmas.size(); ++i)
+    sigmas_a[i] = full.sigmas[i] > 0.f ? shift_sigma(full.sigmas[i], full.shift_video, full.shift_audio) : 0.f;
+
   const std::size_t v_floats = full.video.size();
   const std::size_t a_floats = full.audio.size();
   std::vector<float> xv = full.video;
   std::vector<float> xa = full.audio;
-  std::vector<float> x_in_v, x_in_a;
   std::vector<float> d_v(v_floats), d_a(a_floats), w_hw(std::size_t(full.video_h) * full.video_w);
   std::vector<float> prev_v, prev2_v, prev_a, prev2_a;
   Result out;
+  RefinedTextCache text_cache;
   int noise_idx = 0;
 
-  Request prep_req = build_tile_request(full, ys[0].first, ys[0].second, xs[0].first, xs[0].second);
-  prep_req.sampler = Sampler::euler;
-  prep_req.sigmas = {full.sigmas[0], 0.f};
-  prep_req.step_noise_video.assign(std::size_t(noise_count(prep_req.sampler, prep_req.sigmas)), {});
-  prep_req.step_noise_audio.assign(std::size_t(noise_count(prep_req.sampler, prep_req.sigmas)), {});
+  std::vector<std::vector<float>> fy_all, fx_all;
+  fy_all.reserve(ys.size());
+  fx_all.reserve(xs.size());
+  for (std::size_t yi = 0; yi < ys.size(); ++yi) fy_all.push_back(tile_feather(ys, yi));
+  for (std::size_t xi = 0; xi < xs.size(); ++xi) fx_all.push_back(tile_feather(xs, xi));
+  std::vector<Request> tile_reqs;
+  tile_reqs.reserve(ys.size() * xs.size());
+  for (const auto& [y0, y1] : ys)
+    for (const auto& [x0, x1] : xs) tile_reqs.push_back(build_tile_request(full, y0, y1, x0, x1));
+
+  Request prep_req = tile_reqs.front();
+  prep_req.step_noise_video.clear();
+  prep_req.step_noise_audio.clear();
   prepare(model, prep_req, attention, 0, stream);
+  prepare_tiled_guidance(prep_req, text_cache);
 
   log("tile", std::format("grid={}x{} tile={}x{}px overlap={}px steps={}", xs.size(), ys.size(),
                           full.tile_width_lat * 16, full.tile_height_lat * 16, full.tile_overlap_lat * 16, steps));
 
-  auto eval_step = [&](float sigma_v, float sigma_a, const std::vector<float>& cur_v, const std::vector<float>& cur_a,
+  auto eval_step = [&](int eval_idx, const std::vector<float>& cur_v, const std::vector<float>& cur_a,
                        std::vector<float>& pred_v, std::vector<float>& pred_a) {
-    apply_mask_input_host(cur_v, full.clean_video, full.mask_video, full.noise_video, sigma_v, x_in_v);
-    apply_mask_input_host(cur_a, full.clean_audio, full.mask_audio, full.noise_audio, sigma_a, x_in_a);
+    const EvalPoint& ev = evals[std::size_t(eval_idx)];
     std::fill(pred_v.begin(), pred_v.end(), 0.f);
     std::fill(w_hw.begin(), w_hw.end(), 0.f);
     bool got_audio = false;
+    double eval_ms = 0.0;
+    std::size_t tile_idx = 0;
     for (std::size_t yi = 0; yi < ys.size(); ++yi) {
       const auto [y0, y1] = ys[yi];
-      const std::vector<float> fy = tile_feather(ys, yi);
-      for (std::size_t xi = 0; xi < xs.size(); ++xi) {
+      const std::vector<float>& fy = fy_all[yi];
+      for (std::size_t xi = 0; xi < xs.size(); ++xi, ++tile_idx) {
         const auto [x0, x1] = xs[xi];
-        const std::vector<float> fx = tile_feather(xs, xi);
-        Request tr = build_tile_request(full, y0, y1, x0, x1);
-        tr.video = crop_video_latent(x_in_v, full.video_t, full.video_h, full.video_w, y0, y1, x0, x1);
-        tr.audio = x_in_a;
-        tr.sampler = Sampler::euler;
-        tr.sigmas = {sigma_v, 0.f};
-        tr.step_noise_video.clear();
-        tr.step_noise_audio.clear();
-        const Result tile_res = render(model, tr, attention, stream);
+        const std::vector<float>& fx = fx_all[xi];
+        Request& tr = tile_reqs[tile_idx];
+        tr.video = crop_video_latent(cur_v, full.video_t, full.video_h, full.video_w, y0, y1, x0, x1);
+        tr.audio = cur_a;
+        const Result tile_res = eval_tiled_step(model, tr, attention, ev, eval_idx, eval_count, text_cache, stream);
         out.refiner_ms += tile_res.refiner_ms;
-        out.step_ms.insert(out.step_ms.end(), tile_res.step_ms.begin(), tile_res.step_ms.end());
+        for (double ms : tile_res.step_ms) eval_ms += ms;
         if (!got_audio && !pred_a.empty()) {
           pred_a = tile_res.audio;
           got_audio = true;
@@ -267,6 +278,7 @@ Result render_tiled(Model& model, const Request& full, const plan::Settings& att
         }
       }
     }
+    out.step_ms.push_back(eval_ms);
     for (int y = 0; y < full.video_h; ++y) {
       for (int x = 0; x < full.video_w; ++x) {
         const float wt = w_hw[std::size_t(y) * full.video_w + x];
@@ -282,25 +294,31 @@ Result render_tiled(Model& model, const Request& full, const plan::Settings& att
     }
     apply_mask_output_host(full.clean_video, full.mask_video, pred_v);
     apply_mask_output_host(full.clean_audio, full.mask_audio, pred_a);
+    if (full.prefix.protect) {
+      const std::size_t hw = std::size_t(full.video_h) * full.video_w;
+      for (int c = 0; c < latent_channels; ++c) {
+        const auto offset = std::size_t(c) * full.video_t * hw;
+        std::copy_n(full.clean_video.data() + offset, full.prefix.count * hw, pred_v.data() + offset);
+        if (!full.prefix.original_first.empty())
+          std::copy_n(full.prefix.original_first.data() + c * hw, hw, pred_v.data() + offset);
+      }
+    }
   };
 
+  int eval_idx = 0;
   for (int step = 0; step < steps; ++step) {
-    const float sigma_v = full.sigmas[std::size_t(step)];
-    const float sigma_a = shift_sigma(sigma_v, full.shift_video, full.shift_audio);
-    eval_step(sigma_v, sigma_a, xv, xa, d_v, d_a);
+    eval_step(eval_idx, xv, xa, d_v, d_a);
     const std::vector<float>* eps_v = nullptr;
     const std::vector<float>* eps_a = nullptr;
     const bool sub = has_substep(full.sampler, full.sigmas, step);
     if (sub) {
       const StepCoeffs sub_v = substep_coeffs(full.sampler, full.sigmas, step);
-      const StepCoeffs sub_a = substep_coeffs(full.sampler, full.sigmas, step);
+      const StepCoeffs sub_a = substep_coeffs(full.sampler, sigmas_a, step);
       std::vector<float> mid_v = xv, mid_a = xa;
       advance_host(sub_v, d_v, nullptr, nullptr, {}, mid_v);
       advance_host(sub_a, d_a, nullptr, nullptr, {}, mid_a);
       const std::vector<float> d0_v = d_v, d0_a = d_a;
-      const float mid_sv = substep_sigma(full.sampler, full.sigmas, step);
-      const float mid_sa = shift_sigma(mid_sv, full.shift_video, full.shift_audio);
-      eval_step(mid_sv, mid_sa, mid_v, mid_a, d_v, d_a);
+      eval_step(eval_idx + 1, mid_v, mid_a, d_v, d_a);
       if (needs_step_noise(full.sampler) && noise_idx < int(full.step_noise_video.size())) {
         eps_v = &full.step_noise_video[std::size_t(noise_idx)];
         eps_a = &full.step_noise_audio[std::size_t(noise_idx)];
@@ -329,6 +347,7 @@ Result render_tiled(Model& model, const Request& full, const plan::Settings& att
         prev_a = d_a;
       }
     }
+    eval_idx += sub ? 2 : 1;
   }
   out.video = std::move(xv);
   out.audio = std::move(xa);

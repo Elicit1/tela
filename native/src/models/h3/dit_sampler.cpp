@@ -477,7 +477,7 @@ void prepare_cfg_state(Model& model, const Request& request, const plan::Setting
   plan::begin(attention, u_layout.plan, k_plan_dims, cfg.plan, cfg.plan_state, stream);
 }
 
-void upload_request_inputs(Model& model, const Request& request, cudaStream_t stream) {
+void upload_request_inputs(Model& model, const Request& request, cudaStream_t stream, bool upload_text = true) {
   using detail::upload;
   Buffers& b = model.buffers;
   const Latents& latents = b.latents;
@@ -494,7 +494,7 @@ void upload_request_inputs(Model& model, const Request& request, cudaStream_t st
               request.mask_video.empty() ? std::vector<float>(video_floats, 1.f) : request.mask_video,
               request.mask_audio.empty() ? std::vector<float>(floats - video_floats, 1.f) : request.mask_audio);
   }
-  upload(b.text_states, request.text, stream);
+  if (upload_text) upload(b.text_states, request.text, stream);
   upload(b.cond_video, request.cond_video, stream);
   upload(b.cond_audio, request.cond_audio, stream);
   if (b.control_latent != nullptr) {
@@ -1669,6 +1669,154 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
   }
   if (has_dwd && dwd_capture.video_h != nullptr)
     run_dwd_head(model, request, dwd_capture, cfg, result, stream);
+  return result;
+}
+
+void prepare_tiled_guidance(const Request& tile_req, RefinedTextCache& cache) {
+  if (tile_req.guidance.is_default()) return;
+  const std::size_t v_floats = std::size_t(latent_channels) * tile_req.video_t * tile_req.video_h * tile_req.video_w;
+  const std::size_t a_floats = tile_req.audio.size();
+  const std::size_t floats = v_floats + a_floats;
+  const std::size_t need = guidance::workspace_bytes(tile_req.guidance, floats, tile_req.has_cfg());
+  if (cache.guidance_arena.capacity() < need) cache.guidance_arena.resize(need);
+}
+
+Result eval_tiled_step(Model& model, const Request& request, const plan::Settings& attention,
+                       const EvalPoint& eval, int eval_idx, int eval_count,
+                       RefinedTextCache& text_cache, cudaStream_t stream) {
+  const plan::Settings eff_attn = apply_skip_reuse(effective_step_attention(request, attention, false),
+                                                   model.buffers.skip_reuse);
+  const int text = detail::text_rows(request);
+  const std::vector<EvalPoint> evals = eval_schedule(request.sampler, request.sigmas);
+  if (int(evals.size()) != eval_count || eval_idx < 0 || eval_idx >= eval_count)
+    throw std::runtime_error("tile: eval index does not match request schedule");
+  const bool has_cfg = request.has_cfg();
+  const int text_u = has_cfg ? int(request.text_uncond.size() / text_dim) : 0;
+
+  CfgState cfg;
+  CfgGraphGuard cfg_graph_guard{model, has_cfg};
+  Buffers& b = model.buffers;
+  b.qkv_stats_valid.fill(false);
+  b.qkv_cfg_branch = 0;
+  upload_request_inputs(model, request, stream, !text_cache.ready);
+  detail::init_render_tables(model, request, eff_attn, stream);
+  if (has_cfg) prepare_cfg_state(model, request, eff_attn, evals, text_u, b.latents.floats, cfg, stream);
+
+  const std::size_t video_floats = b.latents.video_floats, floats = b.latents.floats;
+  Result result;
+  TimerEvents timer;
+  if (!text_cache.ready) {
+    result.refiner_ms = timer.elapsed_ms(stream, [&] {
+      run_refiner(model, b.text_states, text, b.text, stream);
+      if (has_cfg) {
+        if (text_u != text) detail::init_text_tables(model, text_u, stream);
+        CUDA_CHECK(cudaMemcpyAsync(b.text_states, request.text_uncond.data(),
+                                   request.text_uncond.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+        run_refiner(model, b.text_states, text_u, cfg.text, stream, false);
+      }
+    });
+    text_cache.cond.resize(std::size_t(text) * hidden);
+    CUDA_CHECK(cudaMemcpyAsync(text_cache.cond.data(), b.text, text_cache.cond.size() * sizeof(__nv_bfloat16),
+                               cudaMemcpyDeviceToHost, stream));
+    if (has_cfg) {
+      text_cache.uncond.resize(std::size_t(text_u) * hidden);
+      CUDA_CHECK(cudaMemcpyAsync(text_cache.uncond.data(), cfg.text, text_cache.uncond.size() * sizeof(__nv_bfloat16),
+                                 cudaMemcpyDeviceToHost, stream));
+    }
+    gpu::sync_download(stream);
+    if (has_cfg && text_u != text) detail::init_text_tables(model, text, stream);
+    text_cache.ready = true;
+  } else {
+    detail::upload(b.text, text_cache.cond, stream);
+    if (has_cfg) detail::upload(cfg.text, text_cache.uncond, stream);
+  }
+
+  guidance::Workspace guidance_ws{};
+  float* guidance_saved_cond = nullptr;
+  float* guidance_slg_out = nullptr;
+  std::vector<guidance::StreamLayout> guidance_streams;
+  if (!request.guidance.is_default()) {
+    const std::size_t a_floats = floats - video_floats;
+    if (video_floats > 0)
+      guidance_streams.push_back(
+          {0, video_floats, latent_channels, std::size_t(request.video_t) * request.video_h * request.video_w});
+    if (a_floats > 0)
+      guidance_streams.push_back(
+          {video_floats, a_floats, audio_in, std::size_t(audio_streams) * std::size_t(request.audio_t)});
+    const bool need_saved = request.guidance.cfg_norm_strength > 0.f || request.guidance.has_slg();
+    const bool need_slg_buf = request.guidance.has_slg() && !has_cfg;
+    const std::size_t need = guidance::workspace_bytes(request.guidance, floats, has_cfg);
+    if (text_cache.guidance_arena.capacity() < need)
+      throw std::logic_error("tile: guidance_arena not pre-sized by prepare_tiled_guidance");
+    Bump gb = Bump::over(text_cache.guidance_arena.at(0), text_cache.guidance_arena.capacity());
+    guidance_ws.scratch = gb.alloc<double>(guidance::k_scratch_doubles, 256);
+    if (need_saved) guidance_saved_cond = gb.alloc<float>(floats, 256);
+    if (need_slg_buf) guidance_slg_out = gb.alloc<float>(floats, 256);
+  }
+
+  const double step_ms = timer.elapsed_ms(stream, [&] {
+    detail::mask_input_at(request, b.latents, eval, b.x, b.x_in, stream);
+    evaluate_with_capture(model, request, eval_idx, eval_count, eval, eff_attn, b.x_in, b.denoised, nullptr, stream);
+    const bool slg_now = request.guidance.slg_active(eval.sigma, request.shift_video);
+    if (has_cfg) {
+      {
+        CfgSwapGuard guard(model, cfg);
+        evaluate_with_capture(model, cfg.req, eval_idx, eval_count, eval, eff_attn, b.x_in, cfg.denoised, nullptr,
+                              stream);
+      }
+      if (request.guidance.needs_cfg()) {
+        float* save_dst = (request.guidance.cfg_norm_strength > 0.f || slg_now) ? guidance_saved_cond : nullptr;
+        guidance::apply_cfg_pipeline(request.guidance, b.x_in, b.denoised, cfg.denoised, save_dst,
+                                     request.cfg_scale, eval_idx == 0, guidance_streams, guidance_ws, stream);
+      } else {
+        if (guidance_saved_cond && slg_now)
+          CUDA_CHECK(cudaMemcpyAsync(guidance_saved_cond, b.denoised, floats * sizeof(float),
+                                     cudaMemcpyDeviceToDevice, stream));
+        steps::cfg_combine(b.denoised, cfg.denoised, request.cfg_scale, floats, stream);
+      }
+    } else if (guidance_saved_cond && slg_now) {
+      CUDA_CHECK(cudaMemcpyAsync(guidance_saved_cond, b.denoised, floats * sizeof(float), cudaMemcpyDeviceToDevice,
+                                 stream));
+    }
+    if (slg_now) {
+      float* slg_dst = has_cfg ? cfg.denoised : guidance_slg_out;
+      plan::Settings slg_attn = apply_skip_reuse(eff_attn, true);
+      slg_attn.reblock_reuse = false;
+      const QkvBranchGuard branch_guard(b, k_slg_qkv_branch);
+      evaluate_with_capture(model, request, eval_idx, eval_count, eval, slg_attn, b.x_in, slg_dst, nullptr, stream,
+                            request.guidance.slg_block_mask);
+      for (const guidance::StreamLayout& st : guidance_streams) {
+        guidance::slg_combine(guidance_saved_cond, slg_dst, b.denoised, request.guidance.slg_scale,
+                              request.guidance.slg_rescale, st.offset, st.count, guidance_ws.scratch, stream);
+      }
+    }
+    mask_output(request, b.latents, eval.step, b.denoised, stream);
+  });
+  result.step_ms.push_back(step_ms);
+
+  result.video.resize(video_floats);
+  result.audio.resize(floats - video_floats);
+  {
+    gpu::StreamSyncGuard d2h_guard{stream};
+    CUDA_CHECK(cudaMemcpyAsync(result.video.data(), b.denoised, video_floats * sizeof(float), cudaMemcpyDeviceToHost,
+                               stream));
+    if (!result.audio.empty())
+      CUDA_CHECK(cudaMemcpyAsync(result.audio.data(), b.denoised + video_floats, result.audio.size() * sizeof(float),
+                                 cudaMemcpyDeviceToHost, stream));
+    plan::sync(model.plan);
+    if (model.ref_lora) model.ref_lora->sync();
+    gpu::sync_download(stream);
+    d2h_guard.dismiss();
+  }
+  if (request.prefix.protect) {
+    const std::size_t hw = std::size_t(request.video_h) * request.video_w;
+    for (int c = 0; c < latent_channels; ++c) {
+      const auto offset = std::size_t(c) * request.video_t * hw;
+      std::copy_n(request.clean_video.data() + offset, request.prefix.count * hw, result.video.data() + offset);
+      if (!request.prefix.original_first.empty())
+        std::copy_n(request.prefix.original_first.data() + c * hw, hw, result.video.data() + offset);
+    }
+  }
   return result;
 }
 

@@ -58,6 +58,19 @@ plan::Settings windowed_attention(plan::Settings attention) noexcept;
 Request make_window_request(const Request& base, const ContextWindow& win);
 Request make_window_request(const Request& base, std::span<const ContextWindow> windows, int seq_steps);
 
+struct RefinedTextCache {
+  bool ready = false;
+  std::vector<__nv_bfloat16> cond;
+  std::vector<__nv_bfloat16> uncond;
+  Arena guidance_arena;
+};
+
+void prepare_tiled_guidance(const Request& tile_req, RefinedTextCache& cache);
+
+Result eval_tiled_step(Model& model, const Request& request, const plan::Settings& attention,
+                       const EvalPoint& eval, int eval_idx, int eval_count,
+                       RefinedTextCache& text_cache, cudaStream_t stream);
+
 Result render_windowed(Model& model, const Request& base, std::span<const ContextWindow> windows,
                        const plan::Settings& attention, cudaStream_t stream, int seq_steps);
 

@@ -749,6 +749,7 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
   else spec.checkpoint = parse::path_from_utf8(head_raw);
   bool has_split_steps = false, has_split_sigma = false, has_denoise = false, has_scale = false, has_size = false;
   bool has_steps = false, has_tile = false, has_tile_overlap = false;
+  bool has_win_frames = false, has_win_overlap = false;
 
   for (std::size_t i = 1; i < tokens.size(); ++i) {
     const std::string_view tok = tokens[i];
@@ -786,7 +787,7 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       }
       fail(key, value,
            "unknown modifier '" + std::string(tok) +
-               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, :steps=<n>, :sampler=<name>, :selflift, :tile=WxH, or :tile-overlap=<px>)");
+               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, :steps=<n>, :sampler=<name>, :selflift, :tile=WxH, :tile-overlap=<px>, :window-frames=<n>, or :window-overlap=<n>)");
     }
     if (eq == 0 || eq + 1 == tok.size())
       fail(key, value, "modifier '" + std::string(tok) + "' must have non-empty key and value");
@@ -849,8 +850,24 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
         fail(key, value, "tile-overlap must be a multiple of 32 in [32, 512]");
       spec.tile_overlap = ov;
       has_tile_overlap = true;
+    } else if (mk == "window-frames") {
+      if (has_win_frames) fail(key, value, "duplicate window-frames modifier");
+      const int wf = number<int>(key, value, mv);
+      if (wf < 5 || wf > 362 || (wf - 5) % 17 != 0)
+        fail(key, value, "window-frames must be 5+17k in [5, 362]");
+      spec.window_frames = wf;
+      has_win_frames = true;
+    } else if (mk == "window-overlap") {
+      if (has_win_overlap) fail(key, value, "duplicate window-overlap modifier");
+      const int ov = number<int>(key, value, mv);
+      if (ov < 5 || ov > 362 || (ov - 5) % 17 != 0)
+        fail(key, value, "window-overlap must be 5+17k in [5, 362]");
+      spec.window_overlap = ov;
+      has_win_overlap = true;
     } else {
-      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, steps, size, sampler, tile, or tile-overlap)");
+      fail(key, value,
+           "unknown modifier '" + mk +
+               "' (expected split, denoise, steps, size, sampler, tile, tile-overlap, window-frames, or window-overlap)");
     }
   }
   if (has_split_steps && has_denoise) fail(key, value, "cannot combine :<S1>+<S2> with :denoise=<d>");
@@ -866,6 +883,10 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
   if (has_tile_overlap && !has_tile) fail(key, value, ":tile-overlap=<px> requires :tile=<WxH>");
   if (has_tile && spec.tile_overlap >= std::min(spec.tile_width, spec.tile_height))
     fail(key, value, "tile-overlap must be smaller than both tile width and height");
+  if (has_win_overlap && !has_win_frames) fail(key, value, ":window-overlap=<n> requires :window-frames=<n>");
+  if (has_win_frames && spec.window_overlap >= spec.window_frames)
+    fail(key, value, "window-overlap must be smaller than window-frames");
+  if (has_tile && has_win_frames) fail(key, value, "cannot combine :tile=<WxH> with :window-frames=<n>");
   if (spec.stage2_sampler && spec.mode == LatentUpscaleMode::upscale_only)
     fail(key, value,
          ":sampler=<name> overrides the refine pass only; add :<S1>+<S2> or :denoise=<d> so a second pass exists");
@@ -875,6 +896,8 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
     fail(key, value, ":tile=<WxH> requires a second pass (:<S1>+<S2> or :denoise=<d>)");
   if (has_tile && spec.mode == LatentUpscaleMode::split)
     fail(key, value, ":tile=<WxH> requires :denoise=<d> refine mode");
+  if (has_win_frames && spec.mode == LatentUpscaleMode::upscale_only)
+    fail(key, value, ":window-frames=<n> requires a second pass (:<S1>+<S2> or :denoise=<d>)");
   return spec;
 }
 

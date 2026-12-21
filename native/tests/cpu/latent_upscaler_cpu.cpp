@@ -32,6 +32,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <numeric>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1625,10 +1626,82 @@ void test_selflift_spatial_tiling_and_standalone_refine() {
     };
     check_ok({"latent-upscaler=up.safetensors:denoise=0.25:steps=2", canvas_arg},
              "refine accepts standalone media canvas without mask");
-    check_err({"latent-upscaler=up.safetensors:denoise=0.25:steps=2:tile=512x512", "window-frames=39", "window-overlap=22"},
-              ":tile rejects --window-frames");
+    check_ok({"latent-upscaler=up.safetensors:denoise=0.25:steps=2:tile=512x512", "window-frames=39", "window-overlap=22"},
+             ":tile allows Stage 1 --window-frames");
+    check_ok({"latent-upscaler=up.safetensors:denoise=0.25:steps=2:window-frames=56:window-overlap=22"},
+             "stage2-scoped :window-frames/:window-overlap accepted");
+    check_err({"latent-upscaler=up.safetensors:denoise=0.25:steps=2:tile=512x512:window-frames=56"},
+              ":tile rejects stage2-scoped :window-frames");
+    check_err({"latent-upscaler=up.safetensors:denoise=0.25:steps=2:window-overlap=22"},
+              ":window-overlap requires :window-frames");
+    check_err({"latent-upscaler=up.safetensors:denoise=0.25:steps=2:window-frames=39:window-overlap=39"},
+              ":window-overlap must be smaller than :window-frames");
+    check_err({"latent-upscaler=up.safetensors:4+2", "save-base-latent=" + (dir.dir / "base.safetensors").string()},
+              "save-base-latent rejects split mode");
     check_err({"latent-upscaler=up.safetensors:denoise=0.25:steps=2:tile=512x512", "controlnet=cn.safetensors", "control=c.mp4"},
               ":tile rejects --controlnet");
+  }
+
+  {
+    model::Request full{};
+    full.video_t = 2;
+    full.video_h = 4;
+    full.video_w = 4;
+    full.audio_t = 5;
+    full.shift_video = 6.0f;
+    full.shift_audio = 3.0f;
+    full.sampler = model::Sampler::res_2s;
+    full.sigmas = {1.0f, 0.7f, 0.3f, 0.0f};
+    const std::size_t v_floats = std::size_t(model::latent_channels) * full.video_t * full.video_h * full.video_w;
+    full.video.assign(v_floats, 0.f);
+    full.noise_video.assign(v_floats, 0.f);
+    full.clean_video.assign(v_floats, 0.f);
+    full.mask_video.resize(v_floats);
+    for (int c = 0; c < model::latent_channels; ++c)
+      for (int t = 0; t < full.video_t; ++t)
+        for (int y = 0; y < full.video_h; ++y)
+          for (int x = 0; x < full.video_w; ++x)
+            full.mask_video[((std::size_t(c) * full.video_t + t) * full.video_h + y) * full.video_w + x] =
+                float(y * 10 + x + t * 100);
+    full.audio.assign(std::size_t(model::audio_in) * model::audio_streams * full.audio_t, 0.f);
+    full.noise_audio = full.audio;
+    full.clean_audio = full.audio;
+    full.mask_audio.assign(full.audio.size(), 0.25f);
+    full.prefix.count = 1;
+    full.prefix.strength = 0.5f;
+    full.prefix.protect = true;
+    full.prefix.original_first.resize(std::size_t(model::latent_channels) * full.video_h * full.video_w);
+    for (int c = 0; c < model::latent_channels; ++c)
+      for (int y = 0; y < full.video_h; ++y)
+        for (int x = 0; x < full.video_w; ++x)
+          full.prefix.original_first[(std::size_t(c) * full.video_h + y) * full.video_w + x] = float(c * 100 + y * 10 + x);
+    full.layout.segments.push_back({0, 8, model::layout::Kind::video, 2, 2, 2, false});
+    full.layout.engine_row.resize(8);
+    std::iota(full.layout.engine_row.begin(), full.layout.engine_row.end(), 0);
+    full.layout.positions.assign(24, 0.0);
+
+    const model::Request tr = model::build_tile_request(full, 2, 4, 2, 4);
+    require(tr.mask_audio == full.mask_audio, "build_tile_request preserves mask_audio");
+    require(tr.mask_video.size() == std::size_t(model::latent_channels) * 2 * 2 * 2,
+            "build_tile_request crops mask_video");
+    require(std::abs(tr.mask_video[0] - 22.f) < 1e-6f && std::abs(tr.mask_video[3] - 33.f) < 1e-6f,
+            "build_tile_request copies exact mask_video tile slice");
+    require(tr.prefix.count == 1 && tr.prefix.protect && std::abs(tr.prefix.strength - 0.5f) < 1e-6f,
+            "build_tile_request preserves prefix metadata");
+    require(tr.prefix.original_first.size() == std::size_t(model::latent_channels) * 2 * 2,
+            "build_tile_request crops prefix.original_first");
+    require(std::abs(tr.prefix.original_first[0] - 22.f) < 1e-6f && std::abs(tr.prefix.original_first[3] - 33.f) < 1e-6f,
+            "build_tile_request copies exact prefix.original_first tile slice");
+    require(tr.sigmas == full.sigmas && tr.sampler == full.sampler,
+            "build_tile_request preserves full sampler schedule");
+
+    std::vector<float> sigmas_a(full.sigmas.size());
+    for (std::size_t i = 0; i < full.sigmas.size(); ++i)
+      sigmas_a[i] = full.sigmas[i] > 0.f ? model::shift_sigma(full.sigmas[i], full.shift_video, full.shift_audio) : 0.f;
+    const model::StepCoeffs sub_v = model::substep_coeffs(full.sampler, full.sigmas, 1);
+    const model::StepCoeffs sub_a = model::substep_coeffs(full.sampler, sigmas_a, 1);
+    require(std::abs(sub_v.c_x - sub_a.c_x) > 1e-4f,
+            "res_2s audio substep_coeffs uses shifted audio sigmas");
   }
 }
 
