@@ -58,7 +58,7 @@ layout::Layout crop_layout(const layout::Layout& full, int full_h, int full_w, i
       throw std::runtime_error("tile: incompatible cond segment grid for spatial tiling");
     if (is_video || is_full_cond) {
       const int n = s.t * pth * ptw;
-      segs.push_back({cursor, cursor + n, s.kind, s.t, pth, ptw, s.sparse});
+      segs.push_back({cursor, cursor + n, s.kind, s.t, pth, ptw, s.is_sparse});
       for (int tt = 0; tt < s.t; ++tt) {
         for (int ph = py0; ph < py1; ++ph) {
           for (int pw = px0; pw < px1; ++pw) {
@@ -80,7 +80,7 @@ layout::Layout crop_layout(const layout::Layout& full, int full_h, int full_w, i
       cursor += n;
     } else {
       const int n = s.end - s.begin;
-      segs.push_back({cursor, cursor + n, s.kind, s.t, s.h, s.w, s.sparse});
+      segs.push_back({cursor, cursor + n, s.kind, s.t, s.h, s.w, s.is_sparse});
       for (int r = s.begin; r < s.end; ++r) {
         const int eng = full.engine_row[std::size_t(r)];
         pos.push_back(full.positions[std::size_t(eng) * 3 + 0]);
