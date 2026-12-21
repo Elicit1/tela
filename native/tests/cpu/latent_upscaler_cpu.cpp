@@ -11,6 +11,7 @@
 #include "models/common/vram.h"
 #include "models/h3/config.h"
 #include "models/h3/dit.h"
+#include "models/h3/dit_tiled.h"
 #include "models/h3/latent_upscaler.h"
 #include "models/h3/options.h"
 #include "models/h3/pack.h"
@@ -1506,6 +1507,131 @@ void test_weighted_multistage_progress_bands_and_scope_guard() {
   }
 }
 
+void test_selflift_spatial_tiling_and_standalone_refine() {
+  {
+    const auto spec =
+        model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:denoise=0.3:steps=4:selflift:tile=768x512:tile-overlap=128");
+    require(spec.mode == model::LatentUpscaleMode::refine, "refine mode parsed with modifiers");
+    require(std::abs(spec.denoise - 0.3f) < 1e-6f && spec.refine_steps == 4, "refine denoise and steps parsed");
+    require(spec.selflift, ":selflift flag parsed");
+    require(spec.has_tiling() && spec.tile_width == 768 && spec.tile_height == 512 && spec.tile_overlap == 128,
+            ":tile and :tile-overlap parsed");
+  }
+  {
+    const auto spec = model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:6+2:selflift");
+    require(spec.mode == model::LatentUpscaleMode::split && spec.selflift && !spec.has_tiling(),
+            "split accepts :selflift without tiling");
+  }
+  require(!error_of([] {
+             (void)model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:x2:selflift");
+           }).empty(),
+          "upscale_only rejects :selflift");
+  require(!error_of([] {
+             (void)model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:x2:tile=512x512");
+           }).empty(),
+          "upscale_only rejects :tile");
+  require(!error_of([] {
+             (void)model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:6+2:tile=512x512");
+           }).empty(),
+          "split rejects :tile");
+  require(!error_of([] {
+             (void)model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:denoise=0.3:tile-overlap=64");
+           }).empty(),
+          ":tile-overlap requires :tile");
+  require(!error_of([] {
+             (void)model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:denoise=0.3:tile=500x512");
+           }).empty(),
+          ":tile rejects non-multiple of 32");
+  require(!error_of([] {
+             (void)model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:denoise=0.3:tile=512x512:tile-overlap=512");
+           }).empty(),
+          ":tile-overlap must be smaller than tile size");
+
+  {
+    const auto spans = model::tile_regions(120, 48, 8);
+    require(spans.size() == 3, "tile_regions produces expected count");
+    require(spans.front().first == 0 && spans.back().second == 120, "tile_regions covers full extent");
+    for (const auto& sp : spans) require(sp.second - sp.first == 48, "tile_regions snaps last tile to exact size");
+    std::vector<float> sum(120, 0.f);
+    for (std::size_t i = 0; i < spans.size(); ++i) {
+      const auto w = model::tile_feather(spans, i);
+      require(w.size() == 48, "tile_feather matches tile size");
+      for (int j = 0; j < 48; ++j) sum[std::size_t(spans[i].first + j)] += w[std::size_t(j)];
+    }
+    for (int x = 0; x < 120; ++x) require(sum[std::size_t(x)] > 0.f, "tile_feather keeps full positive coverage");
+    const auto single = model::tile_regions(32, 48, 8);
+    require(single.size() == 1 && single[0].first == 0 && single[0].second == 32, "tile_regions clamps when length <= size");
+  }
+
+  {
+    std::vector<float> direct = {1.f, 1.f, 1.f, 1.f};
+    const std::vector<float> anchor = {1.f, 1.f, 1.f, 1.f};
+    models::h3::selflift_consistency_lift(direct, anchor, 1, 1, 2, 2);
+    for (float v : direct) require(std::abs(v - 1.f) < 1e-6f, "selflift zero residual is identity");
+  }
+  {
+    std::vector<float> direct = {2.f, 2.f, 2.f, 2.f};
+    const std::vector<float> anchor = {0.f, 0.f, 0.f, 0.f};
+    models::h3::selflift_consistency_lift(direct, anchor, 1, 1, 2, 2, 0.25f, 0.f, 0.5f);
+    for (float v : direct) require(std::abs(v - 1.f) < 1e-6f, "selflift constant nonzero residual blends with high=0.5");
+  }
+  {
+    std::vector<float> direct = {0.f, 0.f, 0.f, 4.f};
+    const std::vector<float> anchor = {0.f, 0.f, 0.f, 0.f};
+    models::h3::selflift_consistency_lift(direct, anchor, 1, 1, 2, 2, 0.25f, 0.f, 0.5f);
+    require(std::abs(direct[0]) < 1e-6f && std::abs(direct[3] - 2.f) < 1e-5f,
+            "selflift lifts top-25% residual toward anchor");
+  }
+
+  {
+    std::vector<std::uint8_t> same(4 * 4 * 3, 123);
+    const auto out = models::h3::resize_rgb_bicubic_antialias(same.data(), 1, 4, 4, 4, 4);
+    require(out == same, "bicubic resize same size is exact passthrough");
+  }
+  {
+    std::vector<std::uint8_t> flat(4 * 4 * 3, 80);
+    const auto up = models::h3::resize_rgb_bicubic_antialias(flat.data(), 1, 4, 4, 8, 8);
+    require(up.size() == 8 * 8 * 3, "bicubic 2x upscale output size");
+    for (std::uint8_t px : up) require(std::abs(int(px) - 80) <= 1, "bicubic 2x upscale preserves flat color");
+  }
+  {
+    std::vector<std::uint8_t> checker(8 * 8 * 3);
+    for (int y = 0; y < 8; ++y)
+      for (int x = 0; x < 8; ++x) {
+        const std::uint8_t v = ((x + y) & 1) ? 240 : 16;
+        const std::size_t idx = (std::size_t(y) * 8 + std::size_t(x)) * 3;
+        checker[idx] = v;
+        checker[idx + 1] = v;
+        checker[idx + 2] = v;
+      }
+    const auto down = models::h3::resize_rgb_bicubic_antialias(checker.data(), 1, 8, 8, 4, 4);
+    require(down.size() == 4 * 4 * 3, "bicubic 2x downscale output size");
+    for (std::uint8_t px : down) require(px >= 16 && px <= 240, "bicubic 2x downscale stays bounded");
+  }
+
+  {
+    TempDir dir("lu_standalone_refine");
+    std::ofstream(dir.dir / "c.mp4") << "x";
+    const std::string canvas_arg = "canvas=" + (dir.dir / "c.mp4").string();
+    auto check_ok = [](std::initializer_list<std::string_view> pairs, const char* label) {
+      const std::vector<std::string_view> v(pairs);
+      const engine::Options common = engine::parse(v);
+      require(error_of([&] { models::h3::family().validate(common); }).empty(), label);
+    };
+    auto check_err = [](std::initializer_list<std::string_view> pairs, const char* label) {
+      const std::vector<std::string_view> v(pairs);
+      const engine::Options common = engine::parse(v);
+      require(!error_of([&] { models::h3::family().validate(common); }).empty(), label);
+    };
+    check_ok({"latent-upscaler=up.safetensors:denoise=0.25:steps=2", canvas_arg},
+             "refine accepts standalone media canvas without mask");
+    check_err({"latent-upscaler=up.safetensors:denoise=0.25:steps=2:tile=512x512", "window-frames=39", "window-overlap=22"},
+              ":tile rejects --window-frames");
+    check_err({"latent-upscaler=up.safetensors:denoise=0.25:steps=2:tile=512x512", "controlnet=cn.safetensors", "control=c.mp4"},
+              ":tile rejects --controlnet");
+  }
+}
+
 }
 
 int main() {
@@ -1520,5 +1646,6 @@ int main() {
   test_partial_audio_lock_matrix();
   test_unified_refine_modifiers_same_size_and_sampler();
   test_weighted_multistage_progress_bands_and_scope_guard();
+  test_selflift_spatial_tiling_and_standalone_refine();
   return 0;
 }

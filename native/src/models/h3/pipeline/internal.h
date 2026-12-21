@@ -189,6 +189,10 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
 TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head);
 std::vector<engine::ProgressBand> planned_two_stage_bands(const TwoStagePlan& plan, int stage1_windows = 1);
 void apply_stage2_canvas_lock(std::span<const float> lifted, engine::Canvas& canvas);
+std::vector<std::uint8_t> resize_rgb_bicubic_antialias(const std::uint8_t* src, int frames, int src_h, int src_w,
+                                                       int dst_h, int dst_w);
+void selflift_consistency_lift(std::vector<float>& direct, std::span<const float> anchor, int channels, int t, int h,
+                               int w, float rho = 0.25f, float low = 0.0f, float high = 0.5f);
 void check_two_stage_upfront(const model::Options& opts, const model::Model& model, RenderState& s);
 void pack_request_from_encoded(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                const engine::Encoded& encoded, bool has_guide, bool is_pcrg,

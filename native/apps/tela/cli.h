@@ -33,7 +33,7 @@ inline std::string usage_text() {
       "                   [--cuda-graph off|on|auto] [--strict-fastpath [on|off]] [--swiglu-quant on|off] [--spark-reblock-reuse on|off] [--capture-hessians <dir>] [--save-request <path.safetensors>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--video-codec libx264|h264_nvenc|auto] [--video-preset <preset>]\n"
       "                   [--upscaler <name|path|off>[:x<scale>][:vae=<path>][:quant=int8|bf16][:detail=<0..1>][:interval=<n>][:color-fix=lab|wavelet|adain|off][:batch=<4k+1>][:overlap=<n>][:tile=<px>][:tile-overlap=<px>][:noise=<f>][:seed=<n>]]\n"
       "                   [--interpolate <name|path|off>[:x<mult>][:scale=<f>][:scene-thresh=<f>][:ensemble][:mask-mode=replace|accum]]\n"
-      "                   [--latent-upscaler <name|path|none>[:<S1>+<S2>|:denoise=<d>][:split=<sigma>][:steps=<n>][:sampler=<name>][:size=<WxH>|:x<scale>]]\n"
+      "                   [--latent-upscaler <name|path|none>[:<S1>+<S2>|:denoise=<d>][:split=<sigma>][:steps=<n>][:sampler=<name>][:size=<WxH>|:x<scale>][:selflift][:tile=<WxH>][:tile-overlap=<px>]]\n"
       "                   [-o out.mp4|out.png|folder/] [--name <template>] [--metadata embed|sidecar|none] [--from <file.png|json|mp4|safetensors>] [--offline]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela refmod --ref <path>[:<size>|:match|:max] ... -o <name|path> [--name <label>] [--mask <path>] [--concept <type>] [--description <text>] [--retention <0..1|preset>] [--dtype f32|f16|bf16] [--models <dir>] [--device <n>]\n"

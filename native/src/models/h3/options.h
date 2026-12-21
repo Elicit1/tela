@@ -55,9 +55,12 @@ struct LatentUpscalerSpec {
   float scale = 2.0f;
   int width = 0, height = 0;
   bool same_size = false;
+  bool selflift = false;
+  int tile_width = 0, tile_height = 0, tile_overlap = 128;
   std::optional<Sampler> stage2_sampler;
   bool has_checkpoint() const noexcept { return !checkpoint.empty(); }
   bool active() const noexcept { return has_checkpoint() || same_size; }
+  bool has_tiling() const noexcept { return tile_width > 0 && tile_height > 0; }
   int refvsr_steps() const noexcept { return refine_steps > 0 ? refine_steps : 2; }
   bool operator==(const LatentUpscalerSpec&) const = default;
 };

@@ -232,6 +232,16 @@ void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack
   canvas.orig_rgb = vae::fit_cover(cm.frames.data(), full_frames, cm.width, cm.height, full_w, full_h);
   if (!opts.mask.empty())
     canvas.orig_mask = engine::inpaint::load_mask(opts.mask, full_frames, full_h, full_w);
+  else if (!pack.is_lock_video && opts.latent_upscaler.active() &&
+           opts.latent_upscaler.mode == model::LatentUpscaleMode::refine &&
+           cm.audio_samples > 0 && cm.audio_rate > 0 && cm.audio.size() >= std::size_t(cm.audio_samples) * 2) {
+    canvas.audio = std::move(cm.audio);
+    canvas.audio_samples = cm.audio_samples;
+    canvas.audio_rate = cm.audio_rate;
+    canvas.encode_audio_locked = true;
+    cm.audio_samples = 0;
+    cm.audio_rate = 0;
+  }
 
   if (pack.is_facefix) {
     if (canvas.orig_mask.empty())

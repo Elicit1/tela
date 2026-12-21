@@ -711,7 +711,7 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
   if (value.empty())
     fail(key, value,
          "wanted <name|path|off>[:<S1>+<S2>][:split=<sigma>][:size=<WxH>|x<scale>][:denoise=<d>][:steps=<n>]"
-         "[:sampler=<name>], or none:denoise=<d>[:steps=<n>][:sampler=<name>] for a same-size refine");
+         "[:sampler=<name>][:selflift][:tile=<WxH>][:tile-overlap=<px>], or none:denoise=<d>[:steps=<n>][:sampler=<name>] for a same-size refine");
   const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
   const std::string_view head_raw = tokens.empty() ? std::string_view{} : trim(tokens[0]);
   if (head_raw.empty()) fail(key, value, "missing latent upscaler checkpoint before ':'");
@@ -721,7 +721,7 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
   if (head == "none" || head == "off") spec.same_size = true;
   else spec.checkpoint = parse::path_from_utf8(head_raw);
   bool has_split_steps = false, has_split_sigma = false, has_denoise = false, has_scale = false, has_size = false;
-  bool has_steps = false;
+  bool has_steps = false, has_tile = false, has_tile_overlap = false;
 
   for (std::size_t i = 1; i < tokens.size(); ++i) {
     const std::string_view tok = tokens[i];
@@ -752,9 +752,14 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
         has_scale = true;
         continue;
       }
+      if (tok == "selflift") {
+        if (spec.selflift) fail(key, value, "duplicate selflift modifier");
+        spec.selflift = true;
+        continue;
+      }
       fail(key, value,
            "unknown modifier '" + std::string(tok) +
-               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, :steps=<n>, or :sampler=<name>)");
+               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, :steps=<n>, :sampler=<name>, :selflift, :tile=WxH, or :tile-overlap=<px>)");
     }
     if (eq == 0 || eq + 1 == tok.size())
       fail(key, value, "modifier '" + std::string(tok) + "' must have non-empty key and value");
@@ -798,8 +803,27 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
     } else if (mk == "sampler") {
       if (spec.stage2_sampler) fail(key, value, "duplicate sampler modifier");
       spec.stage2_sampler = named(key, value, sampler_names, ascii_lower(mv));
+    } else if (mk == "tile") {
+      if (has_tile) fail(key, value, "duplicate tile modifier");
+      const std::size_t x = mv.find_first_of("xX");
+      if (x == std::string_view::npos || x == 0 || x + 1 == mv.size() || mv.find_first_of("xX", x + 1) != std::string_view::npos)
+        fail(key, value, "tile must be WxH (e.g. :tile=768x512)");
+      const int tw = number<int>(key, value, mv.substr(0, x));
+      const int th = number<int>(key, value, mv.substr(x + 1));
+      if (tw < 256 || tw > 2048 || th < 256 || th > 2048 || (tw % 32) != 0 || (th % 32) != 0)
+        fail(key, value, "tile WxH must be multiples of 32 in [256, 2048]");
+      spec.tile_width = tw;
+      spec.tile_height = th;
+      has_tile = true;
+    } else if (mk == "tile-overlap") {
+      if (has_tile_overlap) fail(key, value, "duplicate tile-overlap modifier");
+      const int ov = number<int>(key, value, mv);
+      if (ov < 32 || ov > 512 || (ov % 32) != 0)
+        fail(key, value, "tile-overlap must be a multiple of 32 in [32, 512]");
+      spec.tile_overlap = ov;
+      has_tile_overlap = true;
     } else {
-      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, steps, size, or sampler)");
+      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, steps, size, sampler, tile, or tile-overlap)");
     }
   }
   if (has_split_steps && has_denoise) fail(key, value, "cannot combine :<S1>+<S2> with :denoise=<d>");
@@ -812,9 +836,18 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
   if (has_split_steps) spec.mode = LatentUpscaleMode::split;
   else if (has_denoise) spec.mode = LatentUpscaleMode::refine;
   else spec.mode = LatentUpscaleMode::upscale_only;
+  if (has_tile_overlap && !has_tile) fail(key, value, ":tile-overlap=<px> requires :tile=<WxH>");
+  if (has_tile && spec.tile_overlap >= std::min(spec.tile_width, spec.tile_height))
+    fail(key, value, "tile-overlap must be smaller than both tile width and height");
   if (spec.stage2_sampler && spec.mode == LatentUpscaleMode::upscale_only)
     fail(key, value,
          ":sampler=<name> overrides the refine pass only; add :<S1>+<S2> or :denoise=<d> so a second pass exists");
+  if (spec.selflift && spec.mode == LatentUpscaleMode::upscale_only)
+    fail(key, value, ":selflift requires a second pass (:<S1>+<S2> or :denoise=<d>)");
+  if (has_tile && spec.mode == LatentUpscaleMode::upscale_only)
+    fail(key, value, ":tile=<WxH> requires a second pass (:<S1>+<S2> or :denoise=<d>)");
+  if (has_tile && spec.mode == LatentUpscaleMode::split)
+    fail(key, value, ":tile=<WxH> requires :denoise=<d> refine mode");
   return spec;
 }
 

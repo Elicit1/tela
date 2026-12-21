@@ -297,13 +297,19 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
   const bool stage2_mask_lock =
       (lu.mode == model::LatentUpscaleMode::split || lu.mode == model::LatentUpscaleMode::refine) &&
       !parsed.canvas.empty() && !parsed.mask.empty() && !is_latent_canvas_path(parsed.canvas);
-  const bool refvsr_canvas =
-      lu.mode == model::LatentUpscaleMode::refvsr && !parsed.canvas.empty() && parsed.mask.empty();
-  if (lu.active() && (!parsed.canvas.empty() || !parsed.mask.empty()) && !stage2_mask_lock && !refvsr_canvas)
+  const bool standalone_canvas =
+      (lu.mode == model::LatentUpscaleMode::refvsr || lu.mode == model::LatentUpscaleMode::refine) &&
+      !parsed.canvas.empty() && parsed.mask.empty();
+  if (lu.active() && (!parsed.canvas.empty() || !parsed.mask.empty()) && !stage2_mask_lock && !standalone_canvas)
     throw engine::ValidationError(
         "latent-upscaler: --canvas/--mask needs a two-stage mode (:<S1>+<S2> or :denoise=<d>), a media --canvas and "
-        "a --mask (or a TaoMate-RefVSR upsampler with --canvas and no --mask)",
+        "a --mask (or :denoise=<d> / TaoMate-RefVSR with --canvas and no --mask)",
         "latent-upscaler");
+  if (lu.has_tiling() && !parsed.controlnet.empty())
+    throw engine::ValidationError("latent-upscaler: :tile=<WxH> cannot be combined with --controlnet", "controlnet");
+  if (lu.has_tiling() && parsed.window_frames > 0)
+    throw engine::ValidationError("latent-upscaler: :tile=<WxH> cannot be combined with --window-frames",
+                                  "window-frames");
   const bool has_knots = has_explicit_knot_list(parsed);
   if (lu.active() && lu.mode == model::LatentUpscaleMode::split) {
     if (parsed.pack.denoise < 1.f - 1e-6f)
@@ -438,7 +444,10 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
     throw engine::ValidationError("--extend cannot be combined with --latent-upscaler (use --extend <clip>:soft)",
                                   "extend");
   s.two_stage = plan_two_stage_schedule(opts, model.weights.head);
-  s.two_stage.skip_stage1_dit = (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr && s.canvas.active);
+  s.two_stage.skip_stage1_dit =
+      (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr ||
+       (opts.latent_upscaler.mode == model::LatentUpscaleMode::refine && opts.mask.empty())) &&
+      s.canvas.active;
   const auto [w2, h2] = s.canvas.refvsr_framing.active
                             ? std::pair<int, int>{s.canvas.refvsr_framing.stage2_width,
                                                   s.canvas.refvsr_framing.stage2_height}
@@ -479,9 +488,14 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
     pack2.keyframe_until = 0.f;
   }
   const engine::Geometry g2 = engine::geometry(eff2, pack2, (drop_kf || s.keyframes.empty()) ? nullptr : &s.keyframes);
+  engine::Geometry g2_fit = g2;
+  if (opts.latent_upscaler.has_tiling()) {
+    g2_fit.width = std::min(g2_fit.width, opts.latent_upscaler.tile_width);
+    g2_fit.height = std::min(g2_fit.height, opts.latent_upscaler.tile_height);
+  }
   const int steps2 = std::max(1, int(pack2.knots.size()) - 1);
   const plan::Settings attn2 = stage2_attention(opts, s.eff_attn);
-  const engine::WindowPlan wplan2 = plan_h3_windows(opts, model, g2, s.refmod_blocks, attn2, steps2,
+  const engine::WindowPlan wplan2 = plan_h3_windows(opts, model, g2_fit, s.refmod_blocks, attn2, steps2,
                                                     eff2.cfg_scale, !opts.dwd_adapter.empty());
   s.two_stage.stage2_windows = wplan2.is_windowed() ? int(wplan2.windows.size()) : 1;
   engine::check_render_compat(
@@ -498,6 +512,153 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
        .window_blend = opts.window_blend,
        .steps = steps2,
        .guide_clips = opts.guide_clips});
+}
+
+namespace {
+
+float cubic_weight(float x) noexcept {
+  x = std::fabs(x);
+  if (x < 1.f) return ((1.5f * x - 2.5f) * x) * x + 1.f;
+  if (x < 2.f) return ((-0.5f * x + 2.5f) * x - 4.f) * x + 2.f;
+  return 0.f;
+}
+
+struct TapTable {
+  std::vector<int> start;
+  std::vector<int> count;
+  std::vector<float> weights;
+};
+
+TapTable build_cubic_taps(int src_len, int dst_len) {
+  TapTable tab;
+  tab.start.resize(std::size_t(dst_len));
+  tab.count.resize(std::size_t(dst_len));
+  const float scale = float(src_len) / float(dst_len);
+  const float filter_scale = scale > 1.f ? scale : 1.f;
+  const float inv_filter = 1.f / filter_scale;
+  const float support = 2.f * filter_scale;
+  const int max_taps = int(std::ceil(support)) * 2 + 2;
+  tab.weights.resize(std::size_t(dst_len) * std::size_t(max_taps), 0.f);
+  for (int o = 0; o < dst_len; ++o) {
+    const float center = (float(o) + 0.5f) * scale - 0.5f;
+    const int lo = std::max(0, int(std::floor(center - support)));
+    const int hi = std::min(src_len - 1, int(std::ceil(center + support)));
+    tab.start[std::size_t(o)] = lo;
+    tab.count[std::size_t(o)] = hi - lo + 1;
+    float sum = 0.f;
+    for (int i = lo; i <= hi; ++i) {
+      const float w = cubic_weight((float(i) - center) * inv_filter);
+      tab.weights[std::size_t(o) * std::size_t(max_taps) + std::size_t(i - lo)] = w;
+      sum += w;
+    }
+    if (sum != 0.f) {
+      const float inv = 1.f / sum;
+      for (int i = lo; i <= hi; ++i)
+        tab.weights[std::size_t(o) * std::size_t(max_taps) + std::size_t(i - lo)] *= inv;
+    }
+  }
+  return tab;
+}
+
+}
+
+std::vector<std::uint8_t> resize_rgb_bicubic_antialias(const std::uint8_t* src, int frames, int src_h, int src_w,
+                                                       int dst_h, int dst_w) {
+  TELA_CHECK(src != nullptr && frames > 0 && src_h > 0 && src_w > 0 && dst_h > 0 && dst_w > 0,
+             "selflift: invalid resize geometry");
+  if (src_h == dst_h && src_w == dst_w)
+    return std::vector<std::uint8_t>(src, src + std::size_t(frames) * src_h * src_w * 3);
+  const TapTable x_tab = build_cubic_taps(src_w, dst_w);
+  const TapTable y_tab = build_cubic_taps(src_h, dst_h);
+  const std::size_t x_stride = x_tab.weights.size() / std::size_t(dst_w);
+  const std::size_t y_stride = y_tab.weights.size() / std::size_t(dst_h);
+  std::vector<std::uint8_t> out(std::size_t(frames) * dst_h * dst_w * 3);
+  const int batch = 8;
+  std::vector<float> tmp(std::size_t(src_h) * dst_w * 3);
+  for (int f0 = 0; f0 < frames; f0 += batch) {
+    const int f1 = std::min(frames, f0 + batch);
+    for (int f = f0; f < f1; ++f) {
+      const std::uint8_t* sf = src + std::size_t(f) * src_h * src_w * 3;
+      for (int y = 0; y < src_h; ++y) {
+        for (int ox = 0; ox < dst_w; ++ox) {
+          const int x0 = x_tab.start[std::size_t(ox)];
+          const int cnt = x_tab.count[std::size_t(ox)];
+          const float* wt = x_tab.weights.data() + std::size_t(ox) * x_stride;
+          float r = 0.f, g = 0.f, b = 0.f;
+          for (int k = 0; k < cnt; ++k) {
+            const std::uint8_t* p = sf + (std::size_t(y) * src_w + (x0 + k)) * 3;
+            const float wk = wt[k];
+            r += wk * float(p[0]);
+            g += wk * float(p[1]);
+            b += wk * float(p[2]);
+          }
+          float* dst_p = tmp.data() + (std::size_t(y) * dst_w + ox) * 3;
+          dst_p[0] = r;
+          dst_p[1] = g;
+          dst_p[2] = b;
+        }
+      }
+      std::uint8_t* df = out.data() + std::size_t(f) * dst_h * dst_w * 3;
+      for (int oy = 0; oy < dst_h; ++oy) {
+        const int y0 = y_tab.start[std::size_t(oy)];
+        const int cnt = y_tab.count[std::size_t(oy)];
+        const float* wt = y_tab.weights.data() + std::size_t(oy) * y_stride;
+        for (int ox = 0; ox < dst_w; ++ox) {
+          float r = 0.f, g = 0.f, b = 0.f;
+          for (int k = 0; k < cnt; ++k) {
+            const float* p = tmp.data() + (std::size_t(y0 + k) * dst_w + ox) * 3;
+            const float wk = wt[k];
+            r += wk * p[0];
+            g += wk * p[1];
+            b += wk * p[2];
+          }
+          std::uint8_t* dst_p = df + (std::size_t(oy) * dst_w + ox) * 3;
+          dst_p[0] = static_cast<std::uint8_t>(std::clamp(r + 0.5f, 0.f, 255.f));
+          dst_p[1] = static_cast<std::uint8_t>(std::clamp(g + 0.5f, 0.f, 255.f));
+          dst_p[2] = static_cast<std::uint8_t>(std::clamp(b + 0.5f, 0.f, 255.f));
+        }
+      }
+    }
+  }
+  return out;
+}
+
+void selflift_consistency_lift(std::vector<float>& direct, std::span<const float> anchor, int channels, int t, int h,
+                               int w, float rho, float low, float high) {
+  const std::size_t spatial = std::size_t(t) * std::size_t(h) * std::size_t(w);
+  const std::size_t total = std::size_t(channels) * spatial;
+  TELA_CHECK(direct.size() == total && anchor.size() == total && rho > 0.f && rho <= 1.f &&
+                 low >= 0.f && low <= high && high <= 1.f,
+             "selflift: invalid tensor shape or weights");
+  if (spatial == 0) return;
+  std::vector<float> risk(spatial, 0.f);
+  const float inv_c = 1.f / float(channels);
+  for (std::size_t p = 0; p < spatial; ++p) {
+    float acc = 0.f;
+    for (int c = 0; c < channels; ++c) acc += std::fabs(anchor[std::size_t(c) * spatial + p] - direct[std::size_t(c) * spatial + p]);
+    risk[p] = acc * inv_c;
+  }
+  std::vector<float> sorted = risk;
+  const double q = (1.0 - double(rho)) * double(spatial - 1);
+  const std::size_t lo_idx = std::size_t(std::floor(q));
+  const std::size_t hi_idx = std::min(lo_idx + 1, spatial - 1);
+  const float frac = float(q - std::floor(q));
+  std::nth_element(sorted.begin(), sorted.begin() + std::ptrdiff_t(lo_idx), sorted.end());
+  const float lo_val = sorted[lo_idx];
+  float hi_val = lo_val;
+  if (hi_idx > lo_idx) hi_val = *std::min_element(sorted.begin() + std::ptrdiff_t(lo_idx + 1), sorted.end());
+  const float threshold = lo_val + frac * (hi_val - lo_val);
+  const float maximum = *std::max_element(risk.begin(), risk.end());
+  const float denom = std::max(maximum - threshold, 1e-8f);
+  for (std::size_t p = 0; p < spatial; ++p) {
+    const float r = risk[p];
+    if (!(r >= threshold && r > 0.f)) continue;
+    const float wt = (maximum == threshold) ? high : (low + (high - low) * (r - threshold) / denom);
+    for (int c = 0; c < channels; ++c) {
+      const std::size_t idx = std::size_t(c) * spatial + p;
+      direct[idx] += wt * (anchor[idx] - direct[idx]);
+    }
+  }
 }
 
 namespace {
@@ -590,6 +751,38 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
       log("latent_upscaler", std::format("src={}x{} dst={}x{} t={} ms={:.1f}", w1 * 16, h1 * 16, w2 * 16, h2 * 16, t,
                                          s.upscale_ms));
     }
+  }
+
+  if (opts.latent_upscaler.selflift && !opts.latent_upscaler.same_size) {
+    const auto sl_t0 = Clock::now();
+    const std::span<const float> src_lat = standalone_refvsr ? std::span<const float>(s.canvas.encoded.latent)
+                                                             : std::span<const float>(stage1_res.video);
+    const std::size_t dec_need = codecs.decode_scratch_bytes(t, h1, w1, 0, engine::AudioMode::none);
+    ensure_vram(model, opts.device, opts.vram_budget_bytes, stream, dec_need, std::size_t(256) << 20, "selflift_decode");
+    model::Result dec_in;
+    dec_in.video.assign(src_lat.begin(), src_lat.end());
+    model::Request dec_req;
+    dec_req.video_t = t;
+    dec_req.video_h = h1;
+    dec_req.video_w = w1;
+    engine::Geometry g1 = s.geometry;
+    g1.width = w1 * 16;
+    g1.height = h1 * 16;
+    engine::Decoded dec1 =
+        codecs.decode(dec_in, dec_req, s.eff, g1, model.arena, stream, engine::AudioMode::none, {}, false);
+    codecs.finish_decode();
+    std::vector<std::uint8_t> anchor_rgb =
+        resize_rgb_bicubic_antialias(dec1.frames.data(), dec1.frame_count, dec1.height, dec1.width, h2 * 16, w2 * 16);
+    const int anchor_frames = dec1.frame_count;
+    std::vector<std::uint8_t>().swap(dec1.frames);
+    const std::size_t enc_need = codecs.canvas_encode_scratch_bytes(anchor_frames, h2 * 16, w2 * 16);
+    ensure_vram(model, opts.device, opts.vram_budget_bytes, stream, enc_need, std::size_t(512) << 20, "selflift_encode");
+    const std::vector<float> anchor_lat =
+        codecs.encode_canvas(anchor_rgb.data(), anchor_frames, h2 * 16, w2 * 16, model.arena, stream);
+    codecs.finish_encode();
+    selflift_consistency_lift(video_up, anchor_lat, model::latent_channels, t, h2, w2);
+    log("selflift", std::format("src={}x{} dst={}x{} t={} ms={:.1f}", w1 * 16, h1 * 16, w2 * 16, h2 * 16, t,
+                                since_ms(sl_t0)));
   }
 
   if (opts.latent_upscaler.mode == model::LatentUpscaleMode::upscale_only) {
@@ -702,7 +895,12 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   }
 
   const int steps2 = std::max(1, int(s.eff_pack.knots.size()) - 1);
-  s.wplan = plan_h3_windows(opts, model, s.geometry, s.refmod_blocks, s.eff_attn, steps2, s.eff.cfg_scale,
+  engine::Geometry g_fit = s.geometry;
+  if (opts.latent_upscaler.has_tiling()) {
+    g_fit.width = std::min(g_fit.width, opts.latent_upscaler.tile_width);
+    g_fit.height = std::min(g_fit.height, opts.latent_upscaler.tile_height);
+  }
+  s.wplan = plan_h3_windows(opts, model, g_fit, s.refmod_blocks, s.eff_attn, steps2, s.eff.cfg_scale,
                             !opts.dwd_adapter.empty());
   const std::size_t eff_budget = effective_budget_bytes(model, opts.device, opts.vram_budget_bytes);
   pack_request_from_encoded(opts, model, codecs, enc2, s.stage2_has_guide, s.stage2_is_pcrg,
@@ -713,6 +911,11 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   if (!s.wplan.is_windowed()) {
     s.request.dwd_adapter = opts.dwd_adapter;
     s.request.stop_after_step = 0;
+    if (opts.latent_upscaler.has_tiling()) {
+      s.request.tile_width_lat = opts.latent_upscaler.tile_width / 16;
+      s.request.tile_height_lat = opts.latent_upscaler.tile_height / 16;
+      s.request.tile_overlap_lat = opts.latent_upscaler.tile_overlap / 16;
+    }
   } else {
     s.wpacked.base_request.dwd_adapter = opts.dwd_adapter;
     s.wpacked.base_request.stop_after_step = 0;

@@ -20,6 +20,7 @@
 #include "models/h3/controlnet.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit_spectral.h"
+#include "models/h3/dit_tiled.h"
 #include "models/h3/dwd_head.h"
 #include "models/h3/hessian.h"
 #include "models/h3/latent_upscaler.h"
@@ -1149,11 +1150,12 @@ class H3Pipeline final : public engine::Pipeline {
             : ensure_codecs().decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
                                                    s.request.audio_t, s.eff_pack.audio_mode, s.eff_pack.audio_window,
                                                    s.eff_pack.is_lock_video);
-    if (!s.wplan.is_windowed())
-      model::prepare(model_, s.request, s.eff_attn, stage_bytes, stream);
-    else
+    const bool is_tiled = !s.wplan.is_windowed() && s.request.tile_width_lat > 0 && s.request.tile_height_lat > 0;
+    if (s.wplan.is_windowed())
       model::prepare(model_, model::make_window_request(s.wpacked.base_request, s.ctx_windows, s.window_schedule.seq_steps),
                      win_attn, 0, stream);
+    else if (!is_tiled)
+      model::prepare(model_, s.request, s.eff_attn, stage_bytes, stream);
     gpu::sync_setup(stream);
     out.restore_ms = since_ms(mark);
     s.relay.tae = nullptr;
@@ -1201,7 +1203,9 @@ class H3Pipeline final : public engine::Pipeline {
         s.wplan.is_windowed()
             ? model::render_windowed(model_, s.wpacked.base_request, s.ctx_windows, win_attn, stream,
                                      s.window_schedule.seq_steps)
-            : model::render(model_, s.request, s.eff_attn, stream);
+            : (is_tiled
+                   ? model::render_tiled(model_, s.request, s.eff_attn, stream)
+                   : model::render(model_, s.request, s.eff_attn, stream));
     out.sample_ms = since_ms(mark);
     if (model_.is_oneshot && model_.heap.used() == 0) is_ready_ = false;
     if (hessian_cap) {

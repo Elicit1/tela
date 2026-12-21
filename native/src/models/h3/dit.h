@@ -88,6 +88,9 @@ struct Request {
   std::vector<float> control_latent;
   std::vector<float> dial_shift;
   engine::ControlSchedule control;
+  int tile_width_lat = 0;
+  int tile_height_lat = 0;
+  int tile_overlap_lat = 0;
   struct ControlTrack {
     std::vector<float> latent;
     engine::ControlSchedule schedule;
