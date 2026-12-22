@@ -1675,7 +1675,7 @@ void test_selflift_spatial_tiling_and_standalone_refine() {
       for (int y = 0; y < full.video_h; ++y)
         for (int x = 0; x < full.video_w; ++x)
           full.prefix.original_first[(std::size_t(c) * full.video_h + y) * full.video_w + x] = float(c * 100 + y * 10 + x);
-    full.layout.segments.push_back({0, 8, model::layout::Kind::video, 2, 2, 2, false});
+    full.layout.segments.push_back({0, 8, tela::layout::Kind::video, 2, 2, 2, false});
     full.layout.engine_row.resize(8);
     std::iota(full.layout.engine_row.begin(), full.layout.engine_row.end(), 0);
     full.layout.positions.assign(24, 0.0);

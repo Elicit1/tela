@@ -1307,6 +1307,271 @@ TEST_NOINLINE void test_spectral_model_spec() {
   require(check::error_of([] { engine::parse(std::vector<std::string_view>{"spectral=on:2"}); }).find("spectral") != std::string::npos,
           "an out-of-range engine-level delta names the spectral option");
 }
+TEST_NOINLINE void test_duplicate_lora_warnings(const fs::path& scratch, const fs::path& pika_file,
+                                                const fs::path& pika_link, bool has_symlink,
+                                                const std::span<const tela::parse::ModelRoot> roots,
+                                                const fs::path& def_preset) {
+  const auto cap_stderr = [&](auto&& fn) { return check::capture_stderr(scratch / "stderr_capture.log", fn); };
+  const auto count_substr = [](std::string_view hay, std::string_view needle) {
+    std::size_t n = 0, pos = 0;
+    while ((pos = hay.find(needle, pos)) != std::string_view::npos) {
+      ++n;
+      pos += needle.size();
+    }
+    return n;
+  };
+  {
+    const std::string abs_arg = "lora=" + pika_file.string() + ":1.5:branch";
+    const std::vector<std::string_view> args = {
+        "checkpoint=base.safetensors",
+        "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.5",
+        abs_arg,
+    };
+    const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
+    model::Options m = model::parse(eng, false);
+    const std::string err = cap_stderr([&] { engine::resolve_loras(m, roots, true); });
+    const std::string want_warn =
+        "warning: duplicate LoRA 'pika_h3_flex_ref2va_v1_bf16.safetensors' skipped (already loaded); "
+        "to increase strength use --lora pika_h3_flex_ref2va_v1_bf16.safetensors:<strength>, e.g. :2.0";
+    require(m.loras.size() == 1 && m.loras[0].strength == 1.5f && m.loras[0].apply == lora::Apply::branch &&
+                count_substr(err, want_warn) == 1,
+            "duplicate explicit LoRA keeps last entry and emits exact warning once, got:\n" + err);
+  }
+  if (has_symlink) {
+    const std::string abs_arg = "lora=" + pika_file.string() + ":0.8";
+    const std::string sym_arg = "lora=" + pika_link.string() + ":2.0";
+    const std::vector<std::string_view> args = {
+        "checkpoint=base.safetensors",
+        "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.4",
+        abs_arg,
+        sym_arg,
+    };
+    const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
+    model::Options m = model::parse(eng, false);
+    const std::string err = cap_stderr([&] { engine::resolve_loras(m, roots, true); });
+    require(m.loras.size() == 1 && m.loras[0].strength == 2.0f && count_substr(err, "warning: duplicate LoRA") == 1,
+            "3x duplicate LoRA (bare + abs + symlink) keeps last and emits warning once");
+  }
+  {
+    const std::vector<std::string_view> args = {
+        "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.6",
+        "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1.4",
+    };
+    const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
+    model::Options m = model::parse(eng, false);
+    const std::string err = cap_stderr([&] { engine::resolve_loras(m, roots, true); });
+    require(m.loras.size() == 1 && m.loras[0].strength == 1.4f && m.auto_preset_lora_count == 0 &&
+                count_substr(err, "warning: duplicate LoRA") == 1,
+            "auto-preset + 2 explicit Pika keeps last explicit and warns once");
+  }
+  {
+    const std::vector<std::string_view> auto_style = {"lora=style.safetensors:0.4"};
+    const engine::Options eng1 = engine::parse_with_auto_preset(auto_style, {}, true, def_preset);
+    model::Options m1 = model::parse(eng1, false);
+    const std::string err1 = cap_stderr([&] { engine::resolve_loras(m1, roots, true); });
+    require(m1.loras.size() == 2 && m1.auto_preset_lora_count == 1 &&
+                err1.find("warning: duplicate LoRA") == std::string::npos,
+            "auto-preset + distinct style LoRA preserves both with zero warning");
+
+    const std::vector<std::string_view> two_explicit = {
+        "checkpoint=base.safetensors",
+        "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1.0",
+        "lora=style.safetensors:0.4",
+    };
+    const engine::Options eng2 = engine::parse_with_auto_preset(two_explicit, {}, true, def_preset);
+    model::Options m2 = model::parse(eng2, false);
+    const std::string err2 = cap_stderr([&] { engine::resolve_loras(m2, roots, true); });
+    require(m2.loras.size() == 2 && m2.auto_preset_lora_count == 0 && m2.loras[0].strength == 1.0f &&
+                m2.loras[1].strength == 0.4f && err2.find("warning: duplicate LoRA") == std::string::npos,
+            "two distinct explicit LoRAs preserved untouched with zero warning");
+  }
+}
+TEST_NOINLINE void test_multi_audio_and_dry_run(const fs::path& scratch, const fs::path& h3_bin,
+                                                const fs::path& custom_preset);
+TEST_NOINLINE void test_auto_preset_and_lora_dedupe(const fs::path& scratch, const fs::path& h3_bin, int argc,
+                                                    char** argv) {
+  const auto capture_stderr = [&](auto&& fn) { return check::capture_stderr(scratch / "stderr_capture.log", fn); };
+  const fs::path fake_models = scratch / "lora_dedupe_models";
+  const fs::path loras_dir = fake_models / "loras";
+  fs::create_directories(loras_dir);
+  const fs::path pika_file = loras_dir / "pika_h3_flex_ref2va_v1_bf16.safetensors";
+  const fs::path pika_link = loras_dir / "pika_alias.safetensors";
+  const fs::path style_file = loras_dir / "style.safetensors";
+  const fs::path def_preset = scratch / "default.txt";
+  const fs::path custom_preset = scratch / "custom_preset.txt";
+  std::ofstream(pika_file) << "stub";
+  std::ofstream(style_file) << "stub";
+  std::ofstream(def_preset)
+      << "checkpoint=Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors\n"
+      << "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1\n"
+      << "knots=1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0\n"
+      << "spark=on\n";
+  std::ofstream(custom_preset)
+      << "checkpoint=base.safetensors\n"
+      << "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1\n"
+      << "knots=1.0,0.5,0.0\n";
+  std::error_code sym_ec;
+  fs::create_symlink(fs::absolute(pika_file), pika_link, sym_ec);
+
+  const tela::parse::ModelRoot root{fake_models, "test"};
+  const std::span<const tela::parse::ModelRoot> roots(&root, 1);
+
+  {
+    const std::vector<std::string_view> args = {"lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1.0"};
+    const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
+    require(eng.loras.size() == 1 && eng.auto_preset_lora_count == 0 && eng.is_auto_preset &&
+                engine::preset_label(eng) == "default.txt (auto)",
+            "engine::parse_with_auto_preset records default.txt (auto) and deduplicates Pika to 1 LoRA");
+
+    const model::Options m_direct = model::parse(eng);
+    require(m_direct.loras.size() == 1 && m_direct.auto_preset_lora_count == 0 &&
+                m_direct.loras[0].strength == 1.0f && m_direct.is_auto_preset &&
+                engine::preset_label(m_direct) == "default.txt (auto)" && !m_direct.has_explicit_knots,
+            "tela::model::parse replay must keep exactly 1 Pika LoRA (not 2) and preserve preset metadata");
+
+    model::Options m_resolved = model::parse(eng, false);
+    const std::string err = capture_stderr([&] { engine::resolve_loras(m_resolved, roots, true); });
+    require(m_resolved.loras.size() == 1 && m_resolved.auto_preset_lora_count == 0 &&
+                err.find("warning: duplicate LoRA") == std::string::npos,
+            "resolved auto-preset override leaves 1 LoRA with zero duplicate warning");
+  }
+
+  {
+    const std::string abs_arg = "lora=" + pika_file.string() + ":0.5:branch";
+    const std::vector<std::string_view> args = {abs_arg};
+    const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
+    model::Options m = model::parse(eng, false);
+    const std::string err = capture_stderr([&] { engine::resolve_loras(m, roots, true); });
+    require(m.loras.size() == 1 && m.auto_preset_lora_count == 0 && m.loras[0].strength == 0.5f &&
+                m.loras[0].apply == lora::Apply::branch &&
+                err.find("warning: duplicate LoRA") == std::string::npos,
+            "auto-preset bare Pika overridden by explicit full path keeps user strength/mode silently");
+  }
+  if (!sym_ec) {
+    const std::string sym_arg = "lora=" + pika_link.string() + ":0.75";
+    const std::vector<std::string_view> args = {sym_arg};
+    const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
+    model::Options m = model::parse(eng, false);
+    const std::string err = capture_stderr([&] { engine::resolve_loras(m, roots, true); });
+    require(m.loras.size() == 1 && m.auto_preset_lora_count == 0 && m.loras[0].strength == 0.75f &&
+                err.find("warning: duplicate LoRA") == std::string::npos,
+            "auto-preset bare Pika overridden by symlink deduplicates via fs::equivalent silently");
+  }
+
+  {
+    const std::string preset_arg = "preset=" + custom_preset.string();
+    const std::vector<std::string_view> p_args = {preset_arg};
+    const engine::Options eng_p = engine::parse_with_auto_preset(p_args, {}, true, def_preset);
+    const model::Options m_p = model::parse(eng_p);
+    require(!eng_p.preset.empty() && !eng_p.is_auto_preset && engine::preset_label(eng_p) == "custom_preset.txt" &&
+                !m_p.is_auto_preset && engine::preset_label(m_p) == "custom_preset.txt" && m_p.has_explicit_knots,
+            "explicit --preset records filename without (auto) suffix");
+
+    const std::vector<std::string_view> c_args = {"checkpoint=base.safetensors"};
+    const engine::Options eng_c = engine::parse_with_auto_preset(c_args, {}, true, def_preset);
+    const model::Options m_c = model::parse(eng_c);
+    require(eng_c.preset.empty() && !eng_c.is_auto_preset && engine::preset_label(eng_c).empty() &&
+                m_c.preset.empty() && !m_c.is_auto_preset,
+            "explicit --checkpoint skips auto-preset and leaves preset empty");
+
+    const std::string ckpt_arg = "checkpoint=Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors";
+    const std::vector<std::string_view> eq_args = {ckpt_arg};
+    const engine::Options eng_eq = engine::parse_with_auto_preset(eq_args, {}, true, def_preset);
+    const model::Options m_eq = model::parse(eng_eq);
+    require(eng_eq.is_auto_preset && engine::preset_label(eng_eq) == "default.txt (auto)" &&
+                eng_eq.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors" &&
+                eng_eq.loras.size() == 1 &&
+                eng_eq.loras[0].path == "pika_h3_flex_ref2va_v1_bf16.safetensors" &&
+                (m_eq.pack.knots ==
+                 std::vector<float>{1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f}) &&
+                m_eq.attention.variant == plan::Variant::spark && m_eq.loras.size() == 1 && m_eq.is_auto_preset,
+            "explicit default checkpoint keeps the default preset LoRA/knots/Spark stack");
+
+    const std::string lower_ckpt = "checkpoint=minimax-h3_singularity_ref2va_pruned_v1.3_int8.safetensors";
+    const std::vector<std::string_view> lower_args = {lower_ckpt};
+    const engine::Options eng_lower = engine::parse_with_auto_preset(lower_args, {}, true, def_preset);
+    const model::Options m_lower = model::parse(eng_lower);
+    require(eng_lower.is_auto_preset && eng_lower.loras.size() == 1 &&
+                m_lower.attention.variant == plan::Variant::spark,
+            "explicit default checkpoint matches the preset checkpoint case-insensitively");
+
+    for (const char* ov : {"lora=none", "steps=6", "knots=1,0", "sampler=euler", "cfg=1", "shift=2"}) {
+      const std::vector<std::string_view> o_args = {ckpt_arg, ov};
+      const engine::Options eng_o = engine::parse_with_auto_preset(o_args, {}, true, def_preset);
+      const bool has_preset_lora =
+          std::any_of(eng_o.loras.begin(), eng_o.loras.end(), [](const lora::File& f) {
+            return f.path.filename() == "pika_h3_flex_ref2va_v1_bf16.safetensors";
+          });
+      require(eng_o.preset.empty() && !eng_o.is_auto_preset && !has_preset_lora,
+              std::string("explicit ") + ov + " with the default checkpoint skips auto-preset");
+    }
+
+    {
+      const std::vector<std::string_view> add_args = {ckpt_arg, "lora=style.safetensors:1"};
+      const engine::Options eng_add = engine::parse_with_auto_preset(add_args, {}, true, def_preset);
+      require(eng_add.is_auto_preset && eng_add.loras.size() == 2 &&
+                  eng_add.loras[0].path == "pika_h3_flex_ref2va_v1_bf16.safetensors" &&
+                  eng_add.loras[1].path == "style.safetensors" && eng_add.auto_preset_lora_count == 1,
+              "an extra LoRA with the default checkpoint keeps the preset stack and appends to it");
+    }
+
+    {
+      const std::vector<std::string_view> repeat_args = {
+          "checkpoint=C:/models/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors"};
+      const engine::Options eng_first = engine::parse_with_auto_preset(eq_args, {}, true, def_preset);
+      const engine::Options eng_next =
+          engine::parse_with_auto_preset(repeat_args, eng_first, true, def_preset);
+      const std::size_t preset_events =
+          std::count_if(eng_next.history.begin(), eng_next.history.end(), [](const engine::OptionEvent& ev) {
+            return ev.kind == engine::OptionEvent::Kind::auto_preset_begin;
+          });
+      require(eng_next.is_auto_preset && eng_next.loras.size() == 1 && eng_next.auto_preset_lora_count == 1 &&
+                  preset_events == 1,
+              "re-setting options on an engine that already carries the auto preset does not re-apply it");
+
+      const std::vector<std::string_view> reset_args = {"reset", ckpt_arg};
+      const engine::Options eng_reset = engine::parse_with_auto_preset(reset_args, eng_first, true, def_preset);
+      const model::Options m_reset = model::parse(eng_reset);
+      require(eng_reset.is_auto_preset && engine::preset_label(eng_reset) == "default.txt (auto)" &&
+                  eng_reset.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors" &&
+                  eng_reset.loras.size() == 1 && m_reset.attention.variant == plan::Variant::spark &&
+                  (m_reset.pack.knots ==
+                   std::vector<float>{1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f}),
+              "reset + explicit default checkpoint re-applies the auto preset on an engine that had one");
+    }
+
+    {
+      const std::vector<std::string_view> opt_out_args = {ckpt_arg, "steps=25"};
+      const engine::Options eng_opt_out = engine::parse_with_auto_preset(opt_out_args, {}, true, def_preset);
+      require(!eng_opt_out.is_auto_preset && eng_opt_out.preset.empty(),
+              "explicit default checkpoint with --steps opts out of the auto preset");
+      const engine::Options eng_follow_up =
+          engine::parse_with_auto_preset(eq_args, eng_opt_out, true, def_preset);
+      require(!eng_follow_up.is_auto_preset && eng_follow_up.preset.empty() && eng_follow_up.loras.empty() &&
+                  eng_follow_up.steps == 25,
+              "non-reset follow-up with the default checkpoint keeps an earlier opt-out and its --steps");
+
+      const std::vector<std::string_view> other_args = {"checkpoint=other.safetensors"};
+      const engine::Options eng_other = engine::parse_with_auto_preset(other_args, {}, true, def_preset);
+      require(!eng_other.is_auto_preset && eng_other.preset.empty(), "other checkpoint skips the auto preset");
+      const engine::Options eng_switch =
+          engine::parse_with_auto_preset(eq_args, eng_other, true, def_preset);
+      const std::size_t auto_events =
+          std::count_if(eng_switch.history.begin(), eng_switch.history.end(), [](const engine::OptionEvent& ev) {
+            return ev.kind == engine::OptionEvent::Kind::auto_preset_begin;
+          });
+      require(!eng_switch.is_auto_preset && eng_switch.preset.empty() && eng_switch.loras.empty() &&
+                  eng_switch.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors" &&
+                  auto_events == 0,
+              "non-reset follow-up switching to the default checkpoint does not half-apply the preset");
+    }
+  }
+
+  test_duplicate_lora_warnings(scratch, pika_file, pika_link, !sym_ec, roots, def_preset);
+
+  test_multi_audio_and_dry_run(scratch, h3_bin, custom_preset);
+  test_doctor_diagnostics(scratch, h3_bin, argc, argv);
+}
 TEST_NOINLINE void test_multi_audio_and_dry_run(const fs::path& scratch, const fs::path& h3_bin,
                                                 const fs::path& custom_preset) {
   const fs::path log_models = scratch / "silent_probe_models";
@@ -3036,298 +3301,7 @@ int main(int argc, char** argv) {
                                    "gpu-limit=off%", "gpu-limit=on", "gpu-limit=bogus"})
           expect_rejected(bad_gl, "gpu-limit");
 
-        {
-          auto capture_stderr = [&](const std::function<void()>& fn) {
-            const fs::path log_file = scratch / "stderr_capture.log";
-#ifdef _WIN32
-            auto fd_dup = _dup;
-            auto fd_dup2 = _dup2;
-            auto fd_close = _close;
-            auto fd_fileno = _fileno;
-#else
-            auto fd_dup = ::dup;
-            auto fd_dup2 = ::dup2;
-            auto fd_close = ::close;
-            auto fd_fileno = ::fileno;
-#endif
-            std::fflush(stderr);
-            const int saved = fd_dup(2);
-            std::FILE* out = std::fopen(log_file.string().c_str(), "w");
-            require(out != nullptr && saved >= 0, "stderr capture open");
-            fd_dup2(fd_fileno(out), 2);
-            try {
-              fn();
-            } catch (...) {
-              std::fflush(stderr);
-              fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
-              throw;
-            }
-            std::fflush(stderr);
-            fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
-            std::string text;
-            {
-              std::ifstream in(log_file);
-              text.assign((std::istreambuf_iterator<char>(in)), {});
-            }
-            fs::remove(log_file);
-            return text;
-          };
-
-          auto count_substr = [](std::string_view hay, std::string_view needle) {
-            std::size_t n = 0;
-            for (std::size_t pos = 0; (pos = hay.find(needle, pos)) != std::string_view::npos; pos += needle.size()) ++n;
-            return n;
-          };
-
-          const fs::path fake_models = scratch / "lora_dedupe_models";
-          const fs::path loras_dir = fake_models / "loras";
-          fs::create_directories(loras_dir);
-          const fs::path pika_file = loras_dir / "pika_h3_flex_ref2va_v1_bf16.safetensors";
-          const fs::path pika_link = loras_dir / "pika_alias.safetensors";
-          const fs::path style_file = loras_dir / "style.safetensors";
-          const fs::path def_preset = scratch / "default.txt";
-          const fs::path custom_preset = scratch / "custom_preset.txt";
-          std::ofstream(pika_file) << "stub";
-          std::ofstream(style_file) << "stub";
-          std::ofstream(def_preset)
-              << "checkpoint=Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors\n"
-              << "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1\n"
-              << "knots=1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0\n"
-              << "spark=on\n";
-          std::ofstream(custom_preset)
-              << "checkpoint=base.safetensors\n"
-              << "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1\n"
-              << "knots=1.0,0.5,0.0\n";
-          std::error_code sym_ec;
-          fs::create_symlink(fs::absolute(pika_file), pika_link, sym_ec);
-
-          const tela::parse::ModelRoot root{fake_models, "test"};
-          const std::span<const tela::parse::ModelRoot> roots(&root, 1);
-
-          {
-            const std::vector<std::string_view> args = {"lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1.0"};
-            const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
-            require(eng.loras.size() == 1 && eng.auto_preset_lora_count == 0 && eng.is_auto_preset &&
-                        engine::preset_label(eng) == "default.txt (auto)",
-                    "engine::parse_with_auto_preset records default.txt (auto) and deduplicates Pika to 1 LoRA");
-
-            const model::Options m_direct = model::parse(eng);
-            require(m_direct.loras.size() == 1 && m_direct.auto_preset_lora_count == 0 &&
-                        m_direct.loras[0].strength == 1.0f && m_direct.is_auto_preset &&
-                        engine::preset_label(m_direct) == "default.txt (auto)" && !m_direct.has_explicit_knots,
-                    "tela::model::parse replay must keep exactly 1 Pika LoRA (not 2) and preserve preset metadata");
-
-            model::Options m_resolved = model::parse(eng, false);
-            const std::string err = capture_stderr([&] { engine::resolve_loras(m_resolved, roots, true); });
-            require(m_resolved.loras.size() == 1 && m_resolved.auto_preset_lora_count == 0 &&
-                        err.find("warning: duplicate LoRA") == std::string::npos,
-                    "resolved auto-preset override leaves 1 LoRA with zero duplicate warning");
-          }
-
-          {
-            const std::string abs_arg = "lora=" + pika_file.string() + ":0.5:branch";
-            const std::vector<std::string_view> args = {abs_arg};
-            const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
-            model::Options m = model::parse(eng, false);
-            const std::string err = capture_stderr([&] { engine::resolve_loras(m, roots, true); });
-            require(m.loras.size() == 1 && m.auto_preset_lora_count == 0 && m.loras[0].strength == 0.5f &&
-                        m.loras[0].apply == lora::Apply::branch &&
-                        err.find("warning: duplicate LoRA") == std::string::npos,
-                    "auto-preset bare Pika overridden by explicit full path keeps user strength/mode silently");
-          }
-          if (!sym_ec) {
-            const std::string sym_arg = "lora=" + pika_link.string() + ":0.75";
-            const std::vector<std::string_view> args = {sym_arg};
-            const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
-            model::Options m = model::parse(eng, false);
-            const std::string err = capture_stderr([&] { engine::resolve_loras(m, roots, true); });
-            require(m.loras.size() == 1 && m.auto_preset_lora_count == 0 && m.loras[0].strength == 0.75f &&
-                        err.find("warning: duplicate LoRA") == std::string::npos,
-                    "auto-preset bare Pika overridden by symlink deduplicates via fs::equivalent silently");
-          }
-
-          {
-            const std::string preset_arg = "preset=" + custom_preset.string();
-            const std::vector<std::string_view> p_args = {preset_arg};
-            const engine::Options eng_p = engine::parse_with_auto_preset(p_args, {}, true, def_preset);
-            const model::Options m_p = model::parse(eng_p);
-            require(!eng_p.preset.empty() && !eng_p.is_auto_preset && engine::preset_label(eng_p) == "custom_preset.txt" &&
-                        !m_p.is_auto_preset && engine::preset_label(m_p) == "custom_preset.txt" && m_p.has_explicit_knots,
-                    "explicit --preset records filename without (auto) suffix");
-
-            const std::vector<std::string_view> c_args = {"checkpoint=base.safetensors"};
-            const engine::Options eng_c = engine::parse_with_auto_preset(c_args, {}, true, def_preset);
-            const model::Options m_c = model::parse(eng_c);
-            require(eng_c.preset.empty() && !eng_c.is_auto_preset && engine::preset_label(eng_c).empty() &&
-                        m_c.preset.empty() && !m_c.is_auto_preset,
-                    "explicit --checkpoint skips auto-preset and leaves preset empty");
-
-            const std::string ckpt_arg = "checkpoint=Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors";
-            const std::vector<std::string_view> eq_args = {ckpt_arg};
-            const engine::Options eng_eq = engine::parse_with_auto_preset(eq_args, {}, true, def_preset);
-            const model::Options m_eq = model::parse(eng_eq);
-            require(eng_eq.is_auto_preset && engine::preset_label(eng_eq) == "default.txt (auto)" &&
-                        eng_eq.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors" &&
-                        eng_eq.loras.size() == 1 &&
-                        eng_eq.loras[0].path == "pika_h3_flex_ref2va_v1_bf16.safetensors" &&
-                        (m_eq.pack.knots ==
-                         std::vector<float>{1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f}) &&
-                        m_eq.attention.variant == plan::Variant::spark && m_eq.loras.size() == 1 && m_eq.is_auto_preset,
-                    "explicit default checkpoint keeps the default preset LoRA/knots/Spark stack");
-
-            const std::string lower_ckpt = "checkpoint=minimax-h3_singularity_ref2va_pruned_v1.3_int8.safetensors";
-            const std::vector<std::string_view> lower_args = {lower_ckpt};
-            const engine::Options eng_lower = engine::parse_with_auto_preset(lower_args, {}, true, def_preset);
-            const model::Options m_lower = model::parse(eng_lower);
-            require(eng_lower.is_auto_preset && eng_lower.loras.size() == 1 &&
-                        m_lower.attention.variant == plan::Variant::spark,
-                    "explicit default checkpoint matches the preset checkpoint case-insensitively");
-
-            for (const char* ov : {"lora=none", "steps=6", "knots=1,0", "sampler=euler", "cfg=1", "shift=2"}) {
-              const std::vector<std::string_view> o_args = {ckpt_arg, ov};
-              const engine::Options eng_o = engine::parse_with_auto_preset(o_args, {}, true, def_preset);
-              const bool has_preset_lora =
-                  std::any_of(eng_o.loras.begin(), eng_o.loras.end(), [](const lora::File& f) {
-                    return f.path.filename() == "pika_h3_flex_ref2va_v1_bf16.safetensors";
-                  });
-              require(eng_o.preset.empty() && !eng_o.is_auto_preset && !has_preset_lora,
-                      std::string("explicit ") + ov + " with the default checkpoint skips auto-preset");
-            }
-
-            {
-              const std::vector<std::string_view> add_args = {ckpt_arg, "lora=style.safetensors:1"};
-              const engine::Options eng_add = engine::parse_with_auto_preset(add_args, {}, true, def_preset);
-              require(eng_add.is_auto_preset && eng_add.loras.size() == 2 &&
-                          eng_add.loras[0].path == "pika_h3_flex_ref2va_v1_bf16.safetensors" &&
-                          eng_add.loras[1].path == "style.safetensors" && eng_add.auto_preset_lora_count == 1,
-                      "an extra LoRA with the default checkpoint keeps the preset stack and appends to it");
-            }
-
-            {
-              const std::vector<std::string_view> repeat_args = {
-                  "checkpoint=C:/models/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors"};
-              const engine::Options eng_first = engine::parse_with_auto_preset(eq_args, {}, true, def_preset);
-              const engine::Options eng_next =
-                  engine::parse_with_auto_preset(repeat_args, eng_first, true, def_preset);
-              const std::size_t preset_events =
-                  std::count_if(eng_next.history.begin(), eng_next.history.end(), [](const engine::OptionEvent& ev) {
-                    return ev.kind == engine::OptionEvent::Kind::auto_preset_begin;
-                  });
-              require(eng_next.is_auto_preset && eng_next.loras.size() == 1 && eng_next.auto_preset_lora_count == 1 &&
-                          preset_events == 1,
-                      "re-setting options on an engine that already carries the auto preset does not re-apply it");
-
-              const std::vector<std::string_view> reset_args = {"reset", ckpt_arg};
-              const engine::Options eng_reset = engine::parse_with_auto_preset(reset_args, eng_first, true, def_preset);
-              const model::Options m_reset = model::parse(eng_reset);
-              require(eng_reset.is_auto_preset && engine::preset_label(eng_reset) == "default.txt (auto)" &&
-                          eng_reset.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors" &&
-                          eng_reset.loras.size() == 1 && m_reset.attention.variant == plan::Variant::spark &&
-                          (m_reset.pack.knots ==
-                           std::vector<float>{1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f}),
-                      "reset + explicit default checkpoint re-applies the auto preset on an engine that had one");
-            }
-
-            {
-              const std::vector<std::string_view> opt_out_args = {ckpt_arg, "steps=25"};
-              const engine::Options eng_opt_out = engine::parse_with_auto_preset(opt_out_args, {}, true, def_preset);
-              require(!eng_opt_out.is_auto_preset && eng_opt_out.preset.empty(),
-                      "explicit default checkpoint with --steps opts out of the auto preset");
-              const engine::Options eng_follow_up =
-                  engine::parse_with_auto_preset(eq_args, eng_opt_out, true, def_preset);
-              require(!eng_follow_up.is_auto_preset && eng_follow_up.preset.empty() && eng_follow_up.loras.empty() &&
-                          eng_follow_up.steps == 25,
-                      "non-reset follow-up with the default checkpoint keeps an earlier opt-out and its --steps");
-
-              const std::vector<std::string_view> other_args = {"checkpoint=other.safetensors"};
-              const engine::Options eng_other = engine::parse_with_auto_preset(other_args, {}, true, def_preset);
-              require(!eng_other.is_auto_preset && eng_other.preset.empty(), "other checkpoint skips the auto preset");
-              const engine::Options eng_switch =
-                  engine::parse_with_auto_preset(eq_args, eng_other, true, def_preset);
-              const std::size_t auto_events =
-                  std::count_if(eng_switch.history.begin(), eng_switch.history.end(), [](const engine::OptionEvent& ev) {
-                    return ev.kind == engine::OptionEvent::Kind::auto_preset_begin;
-                  });
-              require(!eng_switch.is_auto_preset && eng_switch.preset.empty() && eng_switch.loras.empty() &&
-                          eng_switch.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors" &&
-                          auto_events == 0,
-                      "non-reset follow-up switching to the default checkpoint does not half-apply the preset");
-            }
-          }
-
-          {
-            const std::string abs_arg = "lora=" + pika_file.string() + ":1.5:branch";
-            const std::vector<std::string_view> args = {
-                "checkpoint=base.safetensors",
-                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.5",
-                abs_arg,
-            };
-            const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
-            model::Options m = model::parse(eng, false);
-            const std::string err = capture_stderr([&] { engine::resolve_loras(m, roots, true); });
-            const std::string want_warn =
-                "warning: duplicate LoRA 'pika_h3_flex_ref2va_v1_bf16.safetensors' skipped (already loaded); "
-                "to increase strength use --lora pika_h3_flex_ref2va_v1_bf16.safetensors:<strength>, e.g. :2.0";
-            require(m.loras.size() == 1 && m.loras[0].strength == 1.5f && m.loras[0].apply == lora::Apply::branch &&
-                        count_substr(err, want_warn) == 1,
-                    "duplicate explicit LoRA keeps last entry and emits exact warning once, got:\n" + err);
-          }
-
-          if (!sym_ec) {
-            const std::string abs_arg = "lora=" + pika_file.string() + ":0.8";
-            const std::string sym_arg = "lora=" + pika_link.string() + ":2.0";
-            const std::vector<std::string_view> args = {
-                "checkpoint=base.safetensors",
-                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.4",
-                abs_arg,
-                sym_arg,
-            };
-            const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
-            model::Options m = model::parse(eng, false);
-            const std::string err = capture_stderr([&] { engine::resolve_loras(m, roots, true); });
-            require(m.loras.size() == 1 && m.loras[0].strength == 2.0f &&
-                        count_substr(err, "warning: duplicate LoRA") == 1,
-                    "3x duplicate LoRA (bare + abs + symlink) keeps last and emits warning once");
-          }
-
-          {
-            const std::vector<std::string_view> args = {
-                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.6",
-                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1.4",
-            };
-            const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
-            model::Options m = model::parse(eng, false);
-            const std::string err = capture_stderr([&] { engine::resolve_loras(m, roots, true); });
-            require(m.loras.size() == 1 && m.loras[0].strength == 1.4f && m.auto_preset_lora_count == 0 &&
-                        count_substr(err, "warning: duplicate LoRA") == 1,
-                    "auto-preset + 2 explicit Pika keeps last explicit and warns once");
-          }
-
-          {
-            const std::vector<std::string_view> auto_style = {"lora=style.safetensors:0.4"};
-            const engine::Options eng1 = engine::parse_with_auto_preset(auto_style, {}, true, def_preset);
-            model::Options m1 = model::parse(eng1, false);
-            const std::string err1 = capture_stderr([&] { engine::resolve_loras(m1, roots, true); });
-            require(m1.loras.size() == 2 && m1.auto_preset_lora_count == 1 &&
-                        err1.find("warning: duplicate LoRA") == std::string::npos,
-                    "auto-preset + distinct style LoRA preserves both with zero warning");
-
-            const std::vector<std::string_view> two_explicit = {
-                "checkpoint=base.safetensors",
-                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1.0",
-                "lora=style.safetensors:0.4",
-            };
-            const engine::Options eng2 = engine::parse_with_auto_preset(two_explicit, {}, true, def_preset);
-            model::Options m2 = model::parse(eng2, false);
-            const std::string err2 = capture_stderr([&] { engine::resolve_loras(m2, roots, true); });
-            require(m2.loras.size() == 2 && m2.auto_preset_lora_count == 0 && m2.loras[0].strength == 1.0f &&
-                        m2.loras[1].strength == 0.4f && err2.find("warning: duplicate LoRA") == std::string::npos,
-                    "two distinct explicit LoRAs preserved untouched with zero warning");
-          }
-
-          test_multi_audio_and_dry_run(scratch, h3_bin, custom_preset);
-          test_doctor_diagnostics(scratch, h3_bin, argc, argv);
-        }
+        test_auto_preset_and_lora_dedupe(scratch, h3_bin, argc, argv);
 
         const fs::path aud_a = scratch / "voice1.wav", aud_b = scratch / "voice2.wav";
         const fs::path shots_file = scratch / "multi_audio_shots.json";
