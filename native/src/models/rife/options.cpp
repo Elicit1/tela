@@ -199,6 +199,10 @@ Options parse(const engine::Options& base) {
 }
 
 void validate(const engine::Options& base) {
+  if (!base.loras.empty())
+    throw parse::ValidationError("rife: --lora is not supported", "lora");
+  if (!base.extra.empty())
+    throw parse::ValidationError("rife: unsupported extra option '" + base.extra.front() + "'");
   (void)parse(base);
   if (base.checkpoint.empty()) return;
   const Safetensors st(base.checkpoint);

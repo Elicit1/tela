@@ -66,6 +66,51 @@ std::pair<int, std::string> run_cli(const fs::path& bin, std::initializer_list<s
   return {proc.finish(), std::string(raw.begin(), raw.end())};
 }
 
+std::string write_fake_lu(const fs::path& path, int c = 32, int emb = 16, int kt = 3) {
+  std::vector<std::vector<std::byte>> backing;
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  auto add = [&](std::string name, std::vector<std::int64_t> shape) {
+    std::size_t elems = 1;
+    for (std::int64_t d : shape) elems *= std::size_t(d);
+    backing.emplace_back(elems * sizeof(float), std::byte{0});
+    tensors.emplace_back(std::move(name),
+                         TensorView{Dtype::f32, std::move(shape), backing.back().data(), backing.back().size()});
+  };
+  constexpr int k_ci = model::latent_channels;
+  add("conv_in.weight", {c, k_ci, 3, 3, 3});
+  add("conv_in.bias", {c});
+  add("embed.0.weight", {emb, 1});
+  add("embed.0.bias", {emb});
+  add("embed.2.weight", {emb, emb});
+  add("embed.2.bias", {emb});
+  add("norm_out.weight", {c});
+  add("norm_out.bias", {c});
+  add("conv_out.weight", {k_ci, c, 3, 3, 3});
+  add("conv_out.bias", {k_ci});
+  for (const char* stage : {"in_blocks", "out_blocks"}) {
+    const std::string p0 = std::string(stage) + ".0.";
+    add(p0 + "in_layers.0.weight", {c});
+    add(p0 + "in_layers.0.bias", {c});
+    add(p0 + "in_layers.2.weight", {c, c, 3, 3, 3});
+    add(p0 + "in_layers.2.bias", {c});
+    add(p0 + "emb_layers.1.weight", {c * 2, emb});
+    add(p0 + "emb_layers.1.bias", {c * 2});
+    add(p0 + "out_norm.weight", {c});
+    add(p0 + "out_norm.bias", {c});
+    add(p0 + "out_layers.2.weight", {c, c, 3, 3, 3});
+    add(p0 + "out_layers.2.bias", {c});
+    const std::string p1 = std::string(stage) + ".1.";
+    add(p1 + "norm.weight", {c});
+    add(p1 + "norm.bias", {c});
+    add(p1 + "dwconv.weight", {c, 1, kt, 1, 1});
+    add(p1 + "dwconv.bias", {c});
+    add(p1 + "pwconv.weight", {c, c, 1, 1, 1});
+    add(p1 + "pwconv.bias", {c});
+  }
+  write_safetensors(path, tensors);
+  return path.string();
+}
+
 void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
   const std::string ckpt = "checkpoint=" + touch(tmp.dir / "h3.safetensors");
   const std::string models = "models=" + tmp.dir.string();
@@ -92,7 +137,7 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
                              .string();
   const std::string cn_media = "control=" + touch(tmp.dir / "depth.mp4");
   const std::string bad_cn = "controlnet=" + write_st(tmp.dir / "not_cn.safetensors", {"blocks.0.attn.out_proj.weight"});
-  const std::string lu_path = write_st(tmp.dir / "lu.safetensors", {"conv_in.weight", "conv_out.weight"});
+  const std::string lu_path = write_fake_lu(tmp.dir / "lu.safetensors");
   const std::string lu_up = "latent-upscaler=" + lu_path + ":x2";
   const std::string lu_split = "latent-upscaler=" + lu_path + ":2+1";
   const std::string lu_refine = "latent-upscaler=" + lu_path + ":x2:denoise=0.5";

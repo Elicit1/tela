@@ -1675,10 +1675,12 @@ void test_selflift_spatial_tiling_and_standalone_refine() {
       for (int y = 0; y < full.video_h; ++y)
         for (int x = 0; x < full.video_w; ++x)
           full.prefix.original_first[(std::size_t(c) * full.video_h + y) * full.video_w + x] = float(c * 100 + y * 10 + x);
-    full.layout.segments.push_back({0, 8, tela::layout::Kind::video, 2, 2, 2, false});
-    full.layout.engine_row.resize(8);
+    full.layout.segments.push_back({0, 1, tela::layout::Kind::text, 0, 0, 0, false});
+    full.layout.segments.push_back({1, 9, tela::layout::Kind::video, 2, 2, 2, false});
+    full.layout.engine_row.resize(9);
     std::iota(full.layout.engine_row.begin(), full.layout.engine_row.end(), 0);
-    full.layout.positions.assign(24, 0.0);
+    full.layout.positions.assign(27, 0.0);
+    full.layout.tags = {1};
 
     const model::Request tr = model::build_tile_request(full, 2, 4, 2, 4);
     require(tr.mask_audio == full.mask_audio, "build_tile_request preserves mask_audio");
@@ -1727,7 +1729,8 @@ void test_continuation_chroma_prefix_and_latent_roundtrip() {
     model::PrefixMask p{7, 0.2f, false, {}};
     const std::vector<float> sigmas = {1.f, 0.5f, 0.f};
     const auto lv = p.levels(1.f, sigmas);
-    require(std::abs(lv.value[0] - 0.5f) < 1e-3f && std::abs(lv.value[4] - 0.2f) < 1e-3f,
+    const float want_floor = std::ceil(0.2f * 256.f) / 256.f;
+    require(std::abs(lv.value[0] - 0.5f) < 1e-5f && std::abs(lv.value[4] - want_floor) < 1e-5f,
             "PrefixMask::levels matches policy taper and floor");
   }
   {
@@ -1776,8 +1779,15 @@ void test_continuation_chroma_prefix_and_latent_roundtrip() {
     require(std::abs(next_req.clean_video[0] - 9.0f) < 1e-5f && next_req.mask_video[0] == 0.f,
             "protected first anchor locks frame 0 to clean anchor");
 
-    opts.prefix.frames = 5;
-    next_req.video_t = 10;
+    const fs::path bad_path = dir.dir / "unaligned.safetensors";
+    model::Request bad_req = save_req;
+    bad_req.video_t = 11;
+    model::Result bad_res{};
+    bad_res.video.assign(std::size_t(model::latent_channels) * 11 * 4 * 4, 3.0f);
+    bad_res.audio = res.audio;
+    models::h3::write_base_latent(bad_path, bad_req, bad_res);
+    opts.prefix.latent = bad_path;
+    opts.prefix.frames = 22;
     require(!error_of([&] { models::h3::apply_latent_prefix(opts, next_req); }).empty(),
             "apply_latent_prefix rejects unaligned tail phase");
   }
